@@ -154,6 +154,7 @@
 !/courtkit/util.py
 !/docs/01-channel.md
 !/docs/02-compression.md
+!/docs/03-runbook-themis-1217.md
 !/pilot004/__init__.py
 !/pilot004/agents.py
 !/pilot004/courtroom.py
