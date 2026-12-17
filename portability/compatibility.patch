@@ -1,0 +1,2003 @@
+diff --git a/audit/cross_report.py b/audit/cross_report.py
+index 98020f6e0c00a52cdb176c2630577d7a21455a0d..6465be0e555b2073a5726c0c1ae703390dbe828e 100644
+--- a/audit/cross_report.py
++++ b/audit/cross_report.py
+@@ -364,3 +364,4 @@ def git_notes(folder,lock):
+     patch=git("-c","core.quotePath=false","diff","--no-ext-diff","--no-textconv",point,
+-             "--","benchmark32","b32tests","handoff32","audit/probe_linux_namespace.py","audit/prepare_linux004.py")
++             "--","benchmark32","b32tests","handoff32","audit/probe_linux_namespace.py","audit/prepare_linux004.py",
++             "courtkit/util.py","bench.sh","bench.py","requirements.lock","dependencies.lock.json")
+     require(not FORBIDDEN.search(patch.encode()),"unshareable patch")
+@@ -754,4 +755,4 @@ def release(root,linux,old,prior,out):
+         require(file_sha(out/src)==row['sha256'],"outgoing ZIP mismatch")
+-    for fn in ("原生跨平台运行.md","正式配置与审批.md","models.gpt-seed.example.json","models.example.json",
+-            "clients.example.json","requirements.txt","MCP.json","LOCK.json"):
++    for fn in ("跨平台验收.md","原生跨平台运行.md","正式配置与审批.md","models.gpt-seed.example.json","models.example.json",
++            "clients.example.json","requirements.txt","requirements.lock","dependencies.lock.json","MCP.json","LOCK.json"):
+         source=root/'clean/source'/fn
+diff --git a/audit/dc32_release.py b/audit/dc32_release.py
+index fc7505023af5d3dda320f0579abe5636c87fc01d..d8c357f1cb3b69332dabecd35298e38fd61c8db7 100644
+--- a/audit/dc32_release.py
++++ b/audit/dc32_release.py
+@@ -31,3 +31,3 @@ def source(paths):
+     for k,data in files.items():
+-        target=k if "/" in k or k in ("bench.py","bench.sh") else "handoff35/"+k
++        target=k if "/" in k or k in ("bench.py","bench.sh","requirements.lock","dependencies.lock.json") else "handoff35/"+k
+         require(git("ls-files","--error-unmatch","--",target)==target and
+diff --git a/audit/dual_release.py b/audit/dual_release.py
+index 9ddab4c0e173d8eda81ae9d508da9c93ff93d258..d26031b64084a41e43663e77524aa6ffde9957bb 100644
+--- a/audit/dual_release.py
++++ b/audit/dual_release.py
+@@ -31,3 +31,3 @@ def source(paths):
+     for k,data in files.items():
+-        target=k if "/" in k or k in ("bench.py","bench.sh") else "handoff35/"+k
++        target=k if "/" in k or k in ("bench.py","bench.sh","requirements.lock","dependencies.lock.json") else "handoff35/"+k
+         require(git("ls-files","--error-unmatch","--",target)==target and
+diff --git a/audit/portability.py b/audit/portability.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e624a0e1d2b8ab0c04b260b595c717cb7b0ba2b
+--- /dev/null
++++ b/audit/portability.py
+@@ -0,0 +1,99 @@
++"""Developer-only inventory. Print tracked relative filenames and line numbers, never line text."""
++from __future__ import annotations
++
++import ast
++from collections import Counter, defaultdict
++import os
++from pathlib import Path
++import re
++import subprocess
++import sys
++
++ROOT=Path(__file__).resolve().parents[1]
++sys.path.insert(0,str(ROOT))
++from benchmark32.config import runtime
++from courtkit.util import canonical,require
++
++# These are imported from the verified, case-specific worker copy.
++LOCAL={"benchmark32","courtkit","pilot004"}
++# These project modules are copied to the isolated authenticator's root.
++BRIDGE={"linux_guest","timing_wire"}
++CASE_MODULES={"engine","live_roles","roles","rubric","run","scoring","trial"}
++TOOLS={"audit/probe_linux_namespace.py","audit/prepare_linux004.py"}
++PATTERNS={
++    "personal_location": r"(?i)(?:/(?:Users|Volumes|mnt|media)/|/(?:home|root)/[\w.-]+/|(?:Desktop|Downloads)[/\\]|(?:Desktop|Downloads)[\"']|(?:~|\$HOME)/|Path\.home\(|expanduser\(|[A-Z]:\\(?:Users|Program Files)\\)",
++    "local_identifier": r"(?<!\w)[a-z]\d{6}(?!\w)",
++    "environment_prefix": r"(?i)(?:anaconda\d*|miniconda\d*|\bconda(?:_prefix)?\b|pyenv|virtual_env|/opt/homebrew/|/usr/local/bin)",
++    "temporary": r"/(?:private/)?(?:tmp|temp)\b|/var/(?:folders|tmp)|/dev/shm|\bTMPDIR\b|DC5_TMPDIR|TemporaryDirectory\(|NamedTemporaryFile\(|mk(?:dtemp|stemp)\(|gettempdir\(|\bscratch\(",
++    "mac_only": r"\b(?:caffeinate|codesign|sandbox-exec|osascript|launchctl|Terminal)\b",
++    "system_location": r"(?:^|[\s=\"'(:,])/(?:usr|etc|bin|lib(?:64)?|opt|dev|proc|run|System|Library|private|sbin|var|sys|Applications)(?:[/\s\"']|$)",
++    "absolute_literal": r"""(?:^|[\s=\"'(:,])/(?!/)[\w.-]+(?:/[\w.-]+)*(?=[/\s\"'():,]|$)""",
++}
++
++
++def scope(name,code):
++    if name in code:
++        return "runtime"
++    if name in TOOLS:
++        return "linux_lab"
++    if name.startswith("handoff32/") or name.startswith("b32tests/") and name.count("/")==1:
++        return "packaged_docs_tests"
++    if name.startswith("audit/"):
++        return "development"
++    return "other"
++
++
++def inspect(names):
++    code=set(runtime(ROOT))
++    require(code<=set(names),"untracked runtime files")
++    patterns={k:re.compile(v) for k,v in PATTERNS.items()}
++    scopes=Counter()
++    imports=defaultdict(set)
++    findings=defaultdict(lambda:defaultdict(list))
++    compiled=0
++    for name in sorted(names):
++        p=ROOT/name
++        require(not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(ROOT),"unsafe tracked path")
++        section=scope(name,code)
++        scopes[section]+=1
++        content=p.read_text(encoding="utf-8")
++        for line,text in enumerate(content.splitlines(),1):
++            for label,pattern in patterns.items():
++                if pattern.search(text):
++                    findings[section][label].append(f"{name}:{line}")
++        if p.suffix!=".py":
++            continue
++        tree=ast.parse(content,filename=name)
++        compile(tree,name,"exec",dont_inherit=True)
++        compiled+=1
++        if section!="runtime":
++            continue
++        for node in ast.walk(tree):
++            if isinstance(node,ast.Import):
++                modules=[item.name for item in node.names]
++            elif isinstance(node,ast.ImportFrom) and not node.level and node.module:
++                modules=[node.module]
++            else:
++                continue
++            for module in modules:
++                top=module.partition(".")[0]
++                group=("stdlib" if top in sys.stdlib_module_names else "project" if top in LOCAL
++                       else "bridge" if name=="benchmark32/linux_auth.py" and top in BRIDGE
++                       else "case" if top in CASE_MODULES else "unclassified")
++                imports[group].add(top)
++    return dict(tracked=len(names),scopes=scopes,compiled=compiled,findings=findings,
++                runtime_imports={k:sorted(v) for k,v in imports.items()})
++
++
++def main():
++    # This source-tree audit is never a dependency of the installed benchmark.
++    env=dict(PATH=os.environ.get("PATH","/usr/bin:/bin"),GIT_CONFIG_GLOBAL=os.devnull,
++             GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
++    data=subprocess.check_output(["git","-c","core.fsmonitor=false","ls-files","-z"],cwd=ROOT,env=env)
++    report=inspect(data.decode("utf-8").rstrip("\0").split("\0"))
++    print(canonical(report))
++    return int("unclassified" in report["runtime_imports"])
++
++
++if __name__=="__main__":
++    raise SystemExit(main())
+diff --git a/audit/probe_linux_namespace.py b/audit/probe_linux_namespace.py
+index a924ca810782ae616dd4f5cc5eb7a482f286fcc0..928d51ae0328850b13db8404a944d9f0b4d684cc 100644
+--- a/audit/probe_linux_namespace.py
++++ b/audit/probe_linux_namespace.py
+@@ -6,3 +6,3 @@ from benchmark32.linux_client import Guest,BOOT,freeze,receive
+ from benchmark32.linux_image import Image
+-from benchmark32.official_link import Private,CERT
++from benchmark32.official_link import Private,system_ca
+ from courtkit.util import file_sha
+@@ -83,4 +83,5 @@ exec $B switch_root /system /bootprobe
+             sub={str(Path(n.__file__).with_name("linux_guest.py")):"/linux_guest.py",
++                 str(Path(n.__file__).with_name("timing_wire.py")):"/work/timing_wire.py",
+                  str(Path(n.__file__).with_name("linux_auth.py")):"/work/linux_auth.py",
+-                 str(auth):"/work/auth",str(self.work/"hosts"):"/work/hosts",str(CERT):"/work/certs"}
++                 str(auth):"/work/auth",str(self.work/"hosts"):"/work/hosts",str(system_ca()):"/work/certs"}
+             for dst,src in libs.items():sub[src]=dst
+@@ -90,3 +91,4 @@ exec $B switch_root /system /bootprobe
+             m.file("work/linux_auth.py",Path(n.__file__).with_name("linux_auth.py").read_bytes())
+-            m.file("work/certs",CERT.read_bytes())
++            m.file("work/timing_wire.py",Path(n.__file__).with_name("timing_wire.py").read_bytes())
++            m.file("work/certs",system_ca().read_bytes())
+             m.file("work/authargs.json",json.dumps(launch).encode())
+diff --git a/audit/v3_release.py b/audit/v3_release.py
+index 4173f1c47c044e75c46a4e506b8252d28d2f6406..adc92ec6426a252756d1318a66192faf5c20c0d4 100644
+--- a/audit/v3_release.py
++++ b/audit/v3_release.py
+@@ -34,3 +34,3 @@ def source(lock):
+     payload.update({"LOCK.json":bytes_of(lock),"MCP.json":bytes_of(dict(contract=CONTRACT,sha256=digest(CONTRACT))),
+-                    "requirements.txt":b"# Python >=3.11 on POSIX. Standard library only.\n"})
++                    "requirements.txt":payload["requirements.lock"]})
+     for k,v in payload.items():
+diff --git a/b32tests/test_platform_checks.py b/b32tests/test_platform_checks.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bd06ebde73d151fa6061db4de53a0c1f249a1b5
+--- /dev/null
++++ b/b32tests/test_platform_checks.py
+@@ -0,0 +1,304 @@
++"""Cross-target policy checks. All Linux and synthetic architecture branches here are mocks."""
++import contextlib
++import io
++import json
++import os
++from pathlib import Path
++import sys
++import tarfile
++import tempfile
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++from courtkit.util import IntegrityError, file_sha, sha
++from benchmark32 import linux_native as native, platform_checks as checks
++from benchmark32.client_configuration import make
++from benchmark32.codex_wire import EDITION, ENDPOINT, freeze_wire
++from benchmark32 import LIVE, LOCAL
++from benchmark32.client_install import install, verify_asset
++
++
++class TargetPolicy(unittest.TestCase):
++    def setUp(self):
++        tmp=tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root=Path(tmp.name).resolve()
++        self.binary=self.root/"client"
++        self.binary.write_bytes(b"fixture")
++        self.binary.chmod(0o700)
++
++    def test_normalization_and_unknown_target(self):
++        for name in ("x86_64","AMD64"):
++            self.assertEqual(checks.arch(name),"x86_64")
++        for name in ("aarch64","arm64","ARM64"):
++            self.assertEqual(checks.arch(name),"arm64")
++        for name in ("armv7l","i386","powerpc",""):
++            with self.assertRaises(IntegrityError):
++                checks.arch(name)
++        with patch.object(sys,"platform","win32"),self.assertRaises(IntegrityError):
++            checks.host()
++
++    def test_official_linux_pairs_and_cross_platform_replay(self):
++        targets=checks.dependencies()["codex"]["targets"]
++        for cpu,other in (("x86_64","arm64"),("arm64","x86_64")):
++            spec=targets["linux-"+cpu]
++            cli,proxy=[spec[k]["executable_sha256"] for k in ("cli","proxy")]
++            self.assertTrue(checks.linux_pair(cli,proxy,local=False))
++            self.assertFalse(checks.linux_pair(cli,targets["linux-"+other]["proxy"]["executable_sha256"],local=False))
++            self.assertFalse(checks.linux_pair(spec["cli"]["archive_sha256"],proxy,local=False))
++            with patch.object(sys,"platform","linux"),patch.object(checks,"host",return_value=dict(system="linux",cpu=cpu)):
++                self.assertTrue(checks.linux_pair(cli,proxy))
++                self.assertEqual(checks.linux_pair(cli,proxy,guest=True),cpu=="x86_64")
++                with self.assertRaisesRegex(IntegrityError,"digest_mismatch"):
++                    checks.official_binary(self.binary,"cli")
++                with patch.object(checks,"host",return_value=dict(system="linux",cpu=other)):
++                    self.assertFalse(checks.linux_pair(cli,proxy))
++        self.assertEqual(targets["linux-x86_64"]["cli"]["executable_sha256"],
++            "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f")
++        self.assertEqual(targets["linux-x86_64"]["proxy"]["executable_sha256"],
++            "3f7f09ba31ee6ed673176217a556a26a4432c452a95d3f090ee314678cc6bb4e")
++
++    def test_linux_wire_uses_pair_without_macos_tools(self):
++        model=dict(protocol="responses",url=ENDPOINT,idem=False,max_output_tokens=1024,
++                   env="PACKY_CODEX_API_KEY",params={"reasoning_effort":"high","max_output_tokens":1024})
++        proxy=self.root/"proxy"
++        proxy.write_bytes(b"isolated")
++        proxy.chmod(0o700)
++        for cpu in ("x86_64","arm64"):
++            def pin(path):
++                return checks.target()["proxy" if Path(path)==proxy else "cli"]["executable_sha256"]
++            with patch.object(sys,"platform","linux"),patch.object(checks,"host",return_value=dict(system="linux",cpu=cpu)), \
++                    patch.object(checks,"file_sha",side_effect=pin),patch("benchmark32.codex_wire.file_sha",side_effect=pin), \
++                    patch("benchmark32.mac_auth.signature",side_effect=AssertionError):
++                spec=make(self.binary,proxy=proxy,system="GPT")["GPT"]
++                result=freeze_wire(spec,model,LIVE)
++                self.assertEqual(result["proxy_sha256"],pin(proxy))
++                self.assertNotIn("dedicated_macos",result)
++                with self.assertRaises(IntegrityError):
++                    freeze_wire(spec,model,LOCAL)
++                with self.assertRaises(IntegrityError):
++                    make(self.binary,proxy=proxy,dedicated=True)
++                with self.assertRaises(IntegrityError):
++                    make(self.binary,bundle=self.root,bwrap=self.binary)
++                with self.assertRaises(IntegrityError):
++                    freeze_wire(dict(spec,version="0.0.0"),model,LIVE)
++            self.assertEqual(result["wire"],EDITION)
++
++    def test_mac_signature_and_cpu_are_both_required(self):
++        for cpu,magic in (("arm64",0x0100000c),("x86_64",0x01000007)):
++            with patch.object(sys,"platform","darwin"),patch.object(checks,"host",return_value=dict(system="darwin",cpu=cpu)), \
++                    patch("benchmark32.mac_auth.signature") as signature:
++                self.binary.write_bytes(bytes.fromhex("cffaedfe")+magic.to_bytes(4,"little"))
++                self.assertEqual(checks.official_binary(self.binary,"cli"),self.binary)
++                signature.assert_called_once_with(self.binary,"codex")
++                self.binary.write_bytes(b"incorrect")
++                with self.assertRaises(IntegrityError):
++                    checks.official_binary(self.binary,"cli")
++                with self.assertRaises(IntegrityError):
++                    make(self.binary,bwrap=self.binary)
++                with self.assertRaises(IntegrityError):
++                    make(self.binary,proxy=self.binary)
++                signature.side_effect=PermissionError
++                with self.assertRaises(PermissionError):
++                    checks.official_binary(self.binary,"proxy")
++
++    def test_executable_and_scratch_permissions(self):
++        self.assertEqual(checks.executable(self.binary),self.binary)
++        for mode in (0o600,0o777,0o720,0o4700,0o2700):
++            self.binary.chmod(mode)
++            with self.assertRaises(IntegrityError):
++                checks.executable(self.binary)
++        base=self.root/"tmp"
++        base.mkdir(mode=0o700)
++        with patch.dict(os.environ,{"DC5_TMPDIR":str(base)}):
++            with checks.scratch("court.") as path:
++                self.assertEqual(Path(path).parent,base)
++            self.assertFalse(Path(path).exists())
++            base.chmod(0o755)
++            with self.assertRaises(IntegrityError):
++                checks.scratch("court.")
++        long_path=self.root/("目录"*24)
++        long_path.mkdir(mode=0o700)
++        with patch.dict(os.environ,{"DC5_TMPDIR":str(long_path)}),self.assertRaisesRegex(IntegrityError,"shorter"):
++            checks.scratch("court.",sockets=True)
++        self.assertEqual(list(long_path.iterdir()),[])
++
++    def test_archive_and_installed_bytes_are_separate_pins(self):
++        archive=self.root/"client.tar.gz"
++        with tarfile.open(archive,"w:gz") as out:
++            out.add(self.binary,arcname="client")
++        test={"cli":dict(archive=archive.name,archive_sha256=file_sha(archive))}
++        with patch("benchmark32.client_install.target",return_value=test):
++            verify_asset(self.root,"cli",self.binary)
++            self.binary.write_bytes(b"changed")
++            with self.assertRaisesRegex(IntegrityError,"binary_mismatch"):
++                verify_asset(self.root,"cli",self.binary)
++            test["cli"]["archive_sha256"]=sha(b"wrong")
++            with self.assertRaisesRegex(IntegrityError,"digest_mismatch"):
++                verify_asset(self.root,"cli",self.binary)
++
++    def test_offline_install_checks_both_assets_before_publication(self):
++        dest=self.root/"new tools"
++        test={}
++        for role in ("cli","proxy"):
++            archive=self.root/(role+".tar.gz")
++            with tarfile.open(archive,"w:gz") as out:
++                out.add(self.binary,arcname=role)
++            test[role]=dict(archive=archive.name,archive_sha256=file_sha(archive))
++        with patch("benchmark32.client_install.target",return_value=test), \
++                patch("benchmark32.client_install.official_binary",side_effect=lambda p,r:p):
++            bad=test["proxy"]["archive_sha256"]
++            test["proxy"]["archive_sha256"]="0"*64
++            with self.assertRaisesRegex(IntegrityError,"digest_mismatch"):
++                install(self.root,dest,True)
++            self.assertFalse(dest.exists())
++            test["proxy"]["archive_sha256"]=bad
++            pins=install(self.root,dest,True)
++            self.assertEqual(set(pins),{"cli","proxy"})
++            for name in ("codex","codex-responses-api-proxy"):
++                self.assertEqual((dest/name).read_bytes(),b"fixture")
++                self.assertEqual((dest/name).stat().st_mode & 0o777,0o500)
++            with self.assertRaisesRegex(IntegrityError,"new_client_directory"):
++                install(self.root,dest)
++
++    def test_archive_rejects_paths_links_and_multiple_members(self):
++        archive=self.root/"cli.tar.gz"
++        dest=self.root/"tools"
++        for kind in ("traversal","link","second"):
++            with tarfile.open(archive,"w:gz") as out:
++                if kind=="link":
++                    item=tarfile.TarInfo("cli")
++                    item.type=tarfile.SYMTYPE
++                    item.linkname="../client"
++                    out.addfile(item)
++                else:
++                    out.add(self.binary,arcname="../cli" if kind=="traversal" else "cli")
++                    if kind=="second":
++                        out.add(self.binary,arcname="extra")
++            spec=dict(cli=dict(archive=archive.name,archive_sha256=file_sha(archive)))
++            with patch("benchmark32.client_install.target",return_value=spec),self.assertRaisesRegex(
++                    IntegrityError,"unexpected_archive_layout"):
++                install(self.root,dest)
++            self.assertFalse(dest.exists())
++
++    def test_linux_guest_is_never_an_implicit_arm_fallback(self):
++        from benchmark32 import linux_client
++        with patch.object(sys,"platform","linux"),patch.object(checks,"host",return_value=dict(cpu="arm64")), \
++                self.assertRaisesRegex(IntegrityError,"x86_64"):
++            linux_client.freeze({"linux_bundle":str(self.root)})
++        with patch.object(native.shutil,"which",return_value=None),patch.object(linux_client,"freeze",side_effect=AssertionError), \
++                self.assertRaisesRegex(Exception,"linux_bwrap_missing"):
++            native.freeze({})
++
++    def test_linux_command_keeps_required_namespace_options(self):
++        with patch.object(native,"binaries",return_value=("/usr/bin/python3",self.root,{})):
++            args=native.invocation(self.binary,self.root,self.binary)
++            probe=native.invocation(self.binary,self.root,probe=True)
++        for argv in (args,probe):
++            self.assertTrue({"--die-with-parent","--unshare-all","--unshare-user","--unshare-net",
++                             "--disable-userns","--clearenv","--cap-drop","--remount-ro"}<=set(argv))
++            self.assertEqual(argv[argv.index("--cap-drop")+1],"ALL")
++            self.assertFalse(any(x.endswith(("_API_KEY","_TOKEN")) for x in argv))
++            self.assertNotIn("/bin/sh",argv)
++        for name in ("/codex","/mcp.sock","/relay.sock"):
++            self.assertIn(name,args)
++            self.assertNotIn(name,probe)
++        self.assertEqual(probe[-1],"check")
++
++    def test_linux_bridge_resolves_distro_extensions_and_rejects_missing_libraries(self):
++        for machine,loader in (("aarch64","/lib/ld-linux-aarch64.so.1"),
++                               ("x86_64","/lib64/ld-linux-x86-64.so.2")):
++            lib="/usr/lib/python3.12"
++            extension=lib+"/lib-dynload/_ssl.cpython-312-"+machine+"-linux-gnu.so"
++            libc="/lib/"+machine+"-linux-gnu/libc.so.6"
++            inventory=SimpleNamespace(stdout=json.dumps([lib,[extension]]))
++            linked=SimpleNamespace(returncode=0,stdout=f"  libc.so.6 => {libc} (0x1000)\n  {loader} (0x2000)\n",stderr="")
++            missing=SimpleNamespace(returncode=0,stdout="   libssl.so => not found",stderr="")
++            trusted=SimpleNamespace(st_uid=0,st_mode=0o100755)
++            with patch.object(Path,"resolve",lambda p,strict:p),patch.object(Path,"stat",return_value=trusted), \
++                    patch.object(os,"access",return_value=True),patch.object(native.subprocess,"run") as run:
++                run.side_effect=[inventory,linked,linked]
++                py,standard,files=native.binaries(None)
++                self.assertEqual(standard,Path(lib))
++                self.assertTrue({py,loader,libc}<=set(files))
++                self.assertEqual(run.call_args_list[-1].args[0],["/usr/bin/ldd",extension])
++                run.side_effect=[inventory,missing]
++                with self.assertRaisesRegex(IntegrityError,"incomplete bridge"):
++                    native.binaries(None)
++                run.side_effect=[SimpleNamespace(stdout=json.dumps([lib,["/untrusted/bad.so"]]))]
++                with self.assertRaisesRegex(IntegrityError,"untrusted bridge extension"):
++                    native.binaries(None)
++
++    def test_linux_proxy_command_is_separate_from_client_and_offline_in_dry_mode(self):
++        from benchmark32.official_link import Private
++        pin=file_sha(self.binary)
++        platform=dict(bwrap=str(self.binary),bwrap_sha256=pin,bridge_python=str(self.binary),bridge_python_sha256=pin)
++        test=Private(self.root,platform,test=True)
++        with patch.object(native,"binaries",return_value=(str(self.binary),self.root,{})), \
++                patch("benchmark32.official_link.system_ca",return_value=self.root/"roots"), \
++                patch.object(os,"readlink",return_value="test-namespace"):
++            args=test.native_command(self.binary)
++        self.assertTrue({"/dry","/auth","/timing_wire.py","--die-with-parent","--disable-userns",
++                         "--clearenv","--unshare-net","--unshare-all","--cap-drop"}<=set(args))
++        self.assertEqual(args[args.index("--cap-add")+1],"CAP_NET_BIND_SERVICE")
++        self.assertTrue({"/codex","/room","/home","/mcp.sock","/relay.sock"}.isdisjoint(args))
++        self.assertNotIn("isolated-proxy-test",args)
++        self.assertEqual(args[-2:],["native","test-namespace"])
++
++    def test_linux_proxy_system_certificates_ignore_user_overrides(self):
++        from benchmark32.official_link import system_ca, CA_SOURCES
++        for selected in CA_SOURCES:
++            with patch.object(Path,"is_file",lambda p:p==selected),patch.object(Path,"resolve",lambda p,strict:p), \
++                    patch.object(Path,"stat",return_value=SimpleNamespace(st_mode=0o100644,st_uid=0)), \
++                    patch.object(os,"environ",{"SSL_CERT_FILE":"ignored"}):
++                self.assertEqual(system_ca(),selected)
++                with patch.object(Path,"stat",return_value=SimpleNamespace(st_mode=0o100666,st_uid=0)), \
++                        self.assertRaises(IntegrityError):
++                    system_ca()
++                with patch.object(Path,"stat",return_value=SimpleNamespace(st_mode=0o100644,st_uid=1234)), \
++                        self.assertRaises(IntegrityError):
++                    system_ca()
++
++    def test_dry_proxy_rejects_any_other_input_before_pipe_write(self):
++        from benchmark32.official_link import Private
++        from benchmark32.mac_auth import Dedicated
++        with self.assertRaises(ValueError):
++            Dedicated(self.root,{},test=True).arm("not-a-credential")
++        private=Private(self.root,{},test=True)
++        private.proc=SimpleNamespace(poll=lambda:None)
++        with self.assertRaisesRegex(IntegrityError,"self-test"):
++            private.arm("not-a-credential")
++
++    def test_linux_probe_rejects_shared_scopes_caps_and_network(self):
++        parent={k:"original" for k in native.NS}
++        child={k:"private" for k in native.NS}
++        def probe(scopes,interfaces=("lo",),caps=0,env=None):
++            outputs=[json.dumps({"parent":parent}),f"CapEff: {caps}\nCapPrm: {caps}"]
++            with patch.object(native,"namespaces",return_value=scopes),patch.object(native.os,"environ",env or {}), \
++                    patch.object(native.socket,"if_nameindex",return_value=list(enumerate(interfaces))), \
++                    patch.object(native.os,"access",side_effect=lambda p,m:p in ("/temp","/home")), \
++                    patch.object(Path,"read_text",side_effect=outputs),patch.object(Path,"exists",return_value=False), \
++                    contextlib.redirect_stdout(io.StringIO()) as output:
++                native.inside(True)
++                return output.getvalue().strip()
++        self.assertEqual(probe(child),"linux-court-namespace-ok")
++        for key in parent:
++            with self.assertRaises(SystemExit):
++                probe(dict(child,**{key:parent[key]}))
++        for params in ({"caps":1},{"interfaces":("lo","eth0")},{"env":{"EXAMPLE_API_KEY":"placeholder"}}):
++            with self.assertRaises(SystemExit):
++                probe(child,**params)
++
++    def test_mac_sandbox_keeps_unicode_paths_and_denies_policy_injection(self):
++        from benchmark32.agent_codex import mac_command
++        folder=self.root/"目录 with spaces"
++        folder.mkdir()
++        command=mac_command(folder,self.binary,self.binary,12345,folder/"link.sock",[])
++        policy=(folder/"policy.sb").read_text()
++        self.assertEqual(command[0],"/usr/bin/sandbox-exec")
++        self.assertIn("(deny default)",policy)
++        self.assertIn("localhost:12345",policy)
++        for name in ('bad"name',"line\nbreak","back\\slash"):
++            with self.assertRaises(IntegrityError):
++                mac_command(folder,self.root/name,self.binary,12345,folder/"link.sock",[])
+diff --git a/b32tests/test_platform_process.py b/b32tests/test_platform_process.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..689fa1b44c026a4eb0b044d414c8e3225321b39f
+--- /dev/null
++++ b/b32tests/test_platform_process.py
+@@ -0,0 +1,242 @@
++"""POSIX regressions in disposable directories. Never start a hearing or a provider."""
++import contextlib
++import io
++import json
++import os
++from pathlib import Path
++import select
++import subprocess
++import sys
++import tempfile
++import time
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++from benchmark32 import LOCAL, supervise
++from benchmark32.client_session import Journal
++from benchmark32.config import ROOT
++from benchmark32.doctor import child_env
++from benchmark32.ledger import Ledger
++from benchmark32.unit_guard import Gate, terminate
++from courtkit.util import IntegrityError, atomic, exclusive, read
++
++
++class LocalProcesses(unittest.TestCase):
++    def setUp(self):
++        tmp=tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root=Path(tmp.name).resolve()
++        self.env=child_env(self.root)
++        self.env.update(DC5_PYTHON=sys.executable, DC5_TMPDIR=str(self.root))
++
++    def launch(self, *args, **extra):
++        env=dict(self.env,**extra)
++        return subprocess.run(["/bin/sh",str(ROOT/"bench.sh"),*args],cwd=self.root,env=env,
++                              capture_output=True,stdin=subprocess.DEVNULL,timeout=30)
++
++    def test_doctor_offline_without_a_release_or_login(self):
++        # The only authentication-shaped value is a disposable canary.
++        result=self.launch("doctor",EXAMPLE_API_KEY="scrub-this-sentinel",LANG="C",
++                           PYTHONPATH="not-an-import-root",COURTROOM_TEST_SANDBOX="1")
++        self.assertEqual(result.returncode,0,result.stdout)
++        self.assertNotIn(b"scrub-this-sentinel",result.stdout+result.stderr)
++        self.assertNotIn(str(self.root).encode(),result.stdout)
++        status=json.loads(result.stdout)
++        self.assertEqual(status["model_calls"],0)
++        self.assertFalse(status["authorized"])
++        self.assertEqual(status["release_checked"],(ROOT/"LOCK.json").is_file())
++        self.assertTrue(status["checks"]["mcp"]["unassigned_window_denied"])
++        self.assertTrue(status["checks"]["storage"]["lock_handoff"])
++        self.assertTrue(status["checks"]["storage"]["checkpoint_reopen"])
++        self.assertEqual(list(self.root.iterdir()),[])
++
++    def test_strict_release_and_bad_options_fail_closed(self):
++        if not (ROOT/"LOCK.json").is_file():
++            self.assertEqual(self.launch("doctor","--release").returncode,3)
++        for args in (("--profile","native"),("--responses-proxy","unused"),("--bwrap","unused")):
++            result=self.launch("doctor",*args)
++            self.assertEqual(result.returncode,3)
++            status=json.loads(result.stdout)
++            self.assertEqual(status["status"],"blocked")
++            self.assertEqual(status["model_calls"],0)
++        self.assertEqual(self.launch("doctor",DC5_PYTHON="python3").returncode,2)
++        unsafe=self.root/"public"
++        unsafe.mkdir()
++        unsafe.chmod(0o755)
++        self.assertNotEqual(self.launch("doctor",DC5_TMPDIR=str(unsafe)).returncode,0)
++        self.assertEqual(self.launch("doctor","--work-dir",str(unsafe)).returncode,3)
++
++    def test_unicode_work_dir_and_foreign_current_directory(self):
++        folder=self.root/"测试 folder # %"
++        folder.mkdir(mode=0o700)
++        result=self.launch("doctor","--work-dir",str(folder))
++        self.assertEqual(result.returncode,0,result.stdout)
++        self.assertEqual(list(folder.iterdir()),[])
++
++    def test_shell_prefers_reference_python_even_with_spaces(self):
++        folder=self.root/"private tools"
++        folder.mkdir()
++        (folder/"python3.12").symlink_to(sys.executable)
++        (folder/"python3").symlink_to("/usr/bin/false")
++        result=self.launch("doctor",DC5_PYTHON="",PATH=str(folder)+":/usr/bin:/bin")
++        self.assertEqual(result.returncode,0,result.stdout)
++        self.assertEqual(json.loads(result.stdout)["python"],sys.version.split()[0])
++
++    def test_proxy_preflight_needs_explicit_inputs_and_never_accepts_credentials(self):
++        result=self.launch("doctor","--profile","formal")
++        self.assertEqual(result.returncode,3)
++        self.assertEqual(json.loads(result.stdout)["reason"],"responses_proxy_required")
++        for flag in ("--approval","--confirm","--formal","--models","--clients"):
++            result=self.launch("doctor",flag)
++            self.assertEqual(result.returncode,2)
++
++    def test_untrusted_output_directory_is_rejected(self):
++        home=self.root/"shared"
++        home.mkdir()
++        home.chmod(0o755)
++        with self.assertRaises(IntegrityError):
++            supervise.launch(home,self.root,{"kind":LOCAL,"experiment":"isolated"},SimpleNamespace(background=True))
++        self.assertEqual(list(home.iterdir()),[])
++
++    def test_lock_links_and_mutable_files_are_rejected(self):
++        original=self.root/"original"
++        original.write_bytes(b"protected")
++        original.chmod(0o600)
++        for name in ("link","hard","world"):
++            lock=self.root/name
++            if name=="link":
++                lock.symlink_to(original)
++            elif name=="hard":
++                os.link(original,lock)
++            else:
++                lock.touch()
++                lock.chmod(0o666)
++            with self.assertRaises((IntegrityError,OSError)),exclusive(lock):
++                self.fail("unsafe lock accepted")
++            lock.unlink()
++        self.assertEqual(original.read_bytes(),b"protected")
++
++    def test_capacity_released_when_an_independent_holder_dies(self):
++        code="""import sys
++from pathlib import Path
++sys.path.insert(0,sys.argv[1])
++from benchmark32.unit_guard import Gate
++lease=Gate(Path.cwd(),"isolated-capacity",1)
++assert lease.acquire(.4)
++print("held",flush=True)
++sys.stdin.buffer.read(1)
++"""
++        gate=Gate(self.root,"isolated-capacity",1)
++        with subprocess.Popen([sys.executable,"-ISB","-c",code,str(ROOT)],cwd=self.root,env=self.env,
++                              start_new_session=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as job:
++            try:
++                self.assertTrue(select.select([job.stdout],[],[],10)[0])
++                self.assertEqual(job.stdout.readline(),b"held\n")
++                self.assertFalse(gate.acquire(.05))
++            finally:
++                job.kill()
++                job.wait(5)
++        self.assertTrue(gate.acquire(.5))
++        gate.release()
++
++    def test_supervisor_handoff_preserves_exclusion_and_manifest(self):
++        # Simulate a detached supervisor with a real inherited fd and no coordinator.
++        stub="""import os,sys,fcntl,time
++from pathlib import Path
++fd=int(sys.argv[-1])
++assert os.getpid()==os.getpgrp()
++fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
++assert os.path.samestat(os.fstat(fd),os.stat("supervisor.lock"))
++Path("ready").touch()
++end=time.monotonic()+10
++while not Path("finish").is_file() and time.monotonic()<end:time.sleep(.02)
++"""
++        home=self.root/"output"
++        plan={"kind":LOCAL,"experiment":"isolated"}
++        opts=SimpleNamespace(background=True)
++        popen=subprocess.Popen
++        children=[]
++        def start(cmd,**kwargs):
++            child=popen(cmd,env=self.env,cwd=home,**kwargs)
++            children.append(child)
++            return child
++        with patch.object(supervise,"command",return_value=[sys.executable,"-ISB","-c",stub]), \
++                patch.object(subprocess,"Popen",side_effect=start),contextlib.redirect_stdout(io.StringIO()):
++            try:
++                self.assertEqual(supervise.launch(home,self.root,plan,opts),0)
++                end=time.monotonic()+5
++                while not (home/"ready").exists() and time.monotonic()<end:
++                    time.sleep(.01)
++                self.assertTrue((home/"ready").exists())
++                with self.assertRaises(BlockingIOError):
++                    supervise.launch(home,self.root,plan,opts)
++            finally:
++                (home/"finish").touch()
++                for job in children:
++                    job.wait(12)
++            self.assertEqual([job.returncode for job in children],[0])
++            with self.assertRaises(IntegrityError):
++                supervise.launch(home,self.root,dict(plan,experiment="changed"),opts)
++            self.assertEqual(read(home/"plan.json"),plan)
++
++    def test_forced_group_stop_closes_descendant_pipe_only(self):
++        # This grandchild ignores TERM, but the unrelated new session must survive.
++        descendant="""import signal,os
++signal.signal(signal.SIGTERM,signal.SIG_IGN)
++signal.alarm(10)
++print("ready",flush=True)
++os.read(0,1)
++"""
++        leader="""import signal,subprocess,sys
++subprocess.Popen([sys.executable,"-ISB","-c",sys.argv[1]])
++signal.pause()
++"""
++        params=dict(env=self.env,cwd=self.root,start_new_session=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE)
++        with subprocess.Popen([sys.executable,"-ISB","-c","import os; os.read(0,1)"],**params) as other, \
++                subprocess.Popen([sys.executable,"-ISB","-c",leader,descendant],**params) as job:
++            try:
++                self.assertTrue(select.select([job.stdout],[],[],5)[0])
++                self.assertEqual(job.stdout.readline(),b"ready\n")
++                terminate(job,grace=.1)
++                self.assertTrue(select.select([job.stdout],[],[],2)[0])
++                self.assertEqual(job.stdout.read(),b"")
++                self.assertIsNone(other.poll())
++            finally:
++                job.stdin.close()
++                other.stdin.close()
++                if job.poll() is None:
++                    terminate(job,grace=.1)
++                other.wait(timeout=5)
++
++    def test_native_checkpoint_reopen_append_and_tamper(self):
++        plan={"unit":{"id":"fixture"}}
++        dbpath=self.root/"ledger.db"
++        tid="00000000-0000-0000-0000-000000000001"
++        rel="sessions/2026/01/01/rollout-2026-01-01T00-00-00-"+tid+".jsonl"
++        first=self.root/"one"
++        second=self.root/"two"
++        atomic(first/rel,(json.dumps({"type":"session_meta","payload":{"id":tid}})+"\n").encode())
++        with contextlib.closing(Ledger(dbpath,plan)) as db:
++            journal=Journal(db,first)
++            self.assertTrue(journal.save(tid,"submit/test"))
++            with (first/rel).open("ab") as out:
++                out.write(b'{}\n')
++            self.assertTrue(journal.save(tid,"delivered/test"))
++        with self.assertRaises(IntegrityError):
++            Ledger(dbpath,{"unit":{"id":"different"}})
++        with contextlib.closing(Ledger(dbpath,plan)) as db:
++            rebuilt=Journal(db,second)
++            self.assertEqual(rebuilt.restore(),tid)
++            self.assertEqual((second/rel).read_bytes(),(first/rel).read_bytes())
++            self.assertFalse(rebuilt.save(tid,"duplicate"))
++            third=self.root/"linked"
++            (third/rel).parent.mkdir(parents=True)
++            (third/rel).symlink_to(self.root/"not-created")
++            with self.assertRaises(IntegrityError):
++                Journal(db,third).restore()
++            self.assertFalse((self.root/"not-created").exists())
++            with db.db:
++                db.db.execute("UPDATE publications SET pin='invalid'")
++            with self.assertRaises(IntegrityError):
++                Journal(db,self.root/"three").restore()
+diff --git a/bench.py b/bench.py
+index acdff7456c04a181591818dfab5e560dfe0fd737..cd61c2b51a681cfbf440609b5c8a9e3ec1fa00a4 100755
+--- a/bench.py
++++ b/bench.py
+@@ -14,9 +14,18 @@ if __name__=="__main__":
+                       "study","study-resume","regrade","_study_supervisor","_study_coordinator","_study_unit")
+-    args = [sys.executable,"-I","-S","-B",str(here),*sys.argv[1:]]
++    args = [sys.executable,"-I","-S","-B","-X","utf8",str(here),*sys.argv[1:]]
++    scratch=os.environ.get("DC5_TMPDIR")
++    if scratch:
++        tmp=Path(scratch)
++        if not (tmp.is_absolute() and tmp.is_dir() and not tmp.is_symlink()
++                and tmp.stat().st_uid==os.geteuid() and not tmp.stat().st_mode & 0o077):
++            raise SystemExit("DC5_TMPDIR 需要当前用户的私有绝对目录，权限 0700。")
++        os.environ["TMPDIR"]=str(tmp.resolve())
+     if not formal:
+-        clean = {"PATH":str(Path(sys.executable).parent)+":/usr/bin:/bin","LANG":"en_US.UTF-8",
++        clean = {"PATH":str(Path(sys.executable).parent)+":/usr/bin:/bin","LANG":"C.UTF-8" if sys.platform=="linux" else "en_US.UTF-8",
+                  "HOME":str(here.parent),"COURTROOM_TEST_SANDBOX":"1"}
+-        if os.environ.get("COURTROOM_TEST_SANDBOX")!="1" or set(os.environ)-set(clean)-{"LC_CTYPE","__CF_USER_TEXT_ENCODING"}:
++        if scratch:
++            clean.update(DC5_TMPDIR=scratch,TMPDIR=os.environ["TMPDIR"])
++        if any(os.environ.get(k)!=v for k,v in clean.items()) or set(os.environ)-set(clean)-{"LC_CTYPE","__CF_USER_TEXT_ENCODING"}:
+             os.execve(sys.executable,args,clean)
+-    if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
++    if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode or not sys.flags.utf8_mode:
+         os.execv(sys.executable,args)
+@@ -31,2 +40,15 @@ if __name__=="__main__":
+         sys.addaudithook(private)
++    if sys.argv[1:2]==["doctor"]:
++        # Diagnose incomplete distributor builds before an adapter imports
++        # sqlite3 or ssl. Never include import paths or environment values.
++        import importlib
++        import json
++        missing=[]
++        for module in ("fcntl","hashlib","socket","sqlite3","ssl","tarfile","zlib"):
++            try:importlib.import_module(module)
++            except (ImportError,OSError):missing.append(module)
++        if missing:
++            print(json.dumps(dict(status="blocked",failed_check="stdlib",missing=missing,
++                                  model_calls=0,authorized=False)))
++            raise SystemExit(3)
+     sys.path.insert(0,str(here.parent))
+diff --git a/bench.sh b/bench.sh
+index c242ce25cf640b08d2702ba8425129ec7f498cc1..f42a1440749831e328344a5a559937faa8f500a5 100755
+--- a/bench.sh
++++ b/bench.sh
+@@ -5,8 +5,14 @@ umask 077
+ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+-for python in python3 python3.14 python3.13 python3.12 python3.11; do
+-    if command -v "$python" >/dev/null 2>&1 && "$python" -I -S -B -c 'import sys;sys.exit(sys.version_info < (3,11))'; then
+-        exec "$python" -I -S -B "$here/bench.py" "$@"
++if [ -n "${DC5_PYTHON:-}" ]; then
++    case "$DC5_PYTHON" in
++        /*) exec "$DC5_PYTHON" -I -S -B -X utf8 "$here/bench.py" "$@" ;;
++        *) echo 'DC5_PYTHON 必须是可执行文件的绝对路径。' >&2; exit 2 ;;
++    esac
++fi
++for python in python3.12 python3 python3.11 python3.13 python3.14; do
++    if command -v "$python" >/dev/null 2>&1 && "$python" -I -S -B -X utf8 -c 'import sys;sys.exit(sys.version_info < (3,11))'; then
++        exec "$python" -I -S -B -X utf8 "$here/bench.py" "$@"
+     fi
+ done
+-echo '需要 Python 3.11 或更高版本。' >&2
++echo '请安装 Python 3.12。兼容模式至少需要 Python 3.11。' >&2
+ exit 2
+diff --git a/benchmark32/agent_codex.py b/benchmark32/agent_codex.py
+index a4a3d538f7a7fb13d1e0651c9e9261ccc69c4543..68613e6d3ffc5bb10ad1a3e0a8e39b0ae4257465 100644
+--- a/benchmark32/agent_codex.py
++++ b/benchmark32/agent_codex.py
+@@ -2,3 +2,2 @@
+ from __future__ import annotations
+-import os
+ import queue
+@@ -6,6 +5,4 @@ import re
+ import shutil
+-import signal
+ import subprocess
+ import sys
+-import tempfile
+ import threading
+@@ -23,2 +20,3 @@ from .protocols import RESPONSES
+ from . import LOCAL
++from .platform_checks import VERSION,executable,official_binary,scratch
+ 
+@@ -28,3 +26,3 @@ def mac_command(work,exe,python,port,channel,argv):
+     known=[str(x) for x in (work,exe,python,channel)]
+-    require(all(re.fullmatch(r"[/A-Za-z0-9_ .+-]+",x) for x in known),"unsupported sandbox path")
++    require(all(x.isprintable() and '"' not in x and '\\' not in x for x in known),"unsupported sandbox path")
+     policy=f"""(version 1)
+@@ -144,2 +142,4 @@ class Codex(Adapter):
+         platform={}
++        require(config["version"]==VERSION,"unsupported Codex edition")
++        path=official_binary(config["binary"],"cli")
+         if sys.platform=="darwin":
+@@ -161,4 +161,2 @@ class Codex(Adapter):
+                 or "request_bound" in config),"declare native lifetime bound before live use")
+-        path=Path(config["binary"])
+-        require(path.is_absolute() and path.is_file() and os.access(path,os.X_OK),"missing executable")
+         require(backend.get("protocol")==RESPONSES and backend["params"].get("reasoning_effort"),
+@@ -225,3 +223,3 @@ class Codex(Adapter):
+         start=time.monotonic()
+-        exe=Path(self.profile["binary"])
++        exe=executable(self.profile["binary"])
+         require(file_sha(exe)==self.profile["binary_sha256"] and
+@@ -233,4 +231,3 @@ class Codex(Adapter):
+                 (sys.platform=="darwin" and mode=="darwin-seatbelt-v1"),"wrong isolation platform")
+-        self.disposable=tempfile.TemporaryDirectory(prefix="court.",dir="/private/tmp" if not linux else
+-                         "/dev/shm" if Path("/dev/shm").is_dir() else None)
++        self.disposable=scratch("court.",sockets=True)
+         work=Path(self.disposable.name)
+@@ -292,3 +289,4 @@ class Codex(Adapter):
+         self.send(dict(method="initialized",params={}))
+-        require(self.profile["version"] in hello["userAgent"] and Path(hello["codexHome"])==(paths["root"]/"home" if paths else home),
++        require(re.search(r"(?<![\w.+-])"+re.escape(self.profile["version"])+r"(?![\w.+-])",hello["userAgent"])
++                and Path(hello["codexHome"])==(paths["root"]/"home" if paths else home),
+                 "wrong client version or profile")
+@@ -434,9 +432,11 @@ class Codex(Adapter):
+                 if child.poll() is None:
+-                    if self.group_owner:os.killpg(child.pid,signal.SIGTERM)
+-                    else:child.terminate()
+-                    try:child.wait(2)
+-                    except subprocess.TimeoutExpired:
+-                        if self.group_owner:os.killpg(child.pid,signal.SIGKILL)
+-                        else:child.kill()
+-                        child.wait(timeout=4)
++                    if self.group_owner:
++                        from .unit_guard import terminate
++                        terminate(child,grace=2)
++                    else:
++                        child.terminate()
++                        try:child.wait(2)
++                        except subprocess.TimeoutExpired:
++                            child.kill()
++                            child.wait(timeout=4)
+             if child.stdout:child.stdout.close()
+diff --git a/benchmark32/cli.py b/benchmark32/cli.py
+index 04b6d5e2c0214da650a45679aebaa9bbb481c8c2..ab5d10dbdee902fa67d5c5953aea3a00dbdbd92d 100644
+--- a/benchmark32/cli.py
++++ b/benchmark32/cli.py
+@@ -16,3 +16,5 @@ from .lab import FAULTS
+ def parser():
+-    top = argparse.ArgumentParser(description="Dynamic Courtroom 32 题统一入口",allow_abbrev=False)
++    top = argparse.ArgumentParser(description="Dynamic Courtroom 32 题统一入口",
++        epilog="环境检查用 doctor，客户端安装用 install-client，配置用 native-config，正式实验统一使用 study。",
++        allow_abbrev=False)
+     group = top.add_subparsers(dest="verb",required=True,metavar="操作")
+@@ -170,2 +172,8 @@ def main():
+     try:
++        if sys.argv[1:2]==["doctor"]:
++            from .doctor import run
++            return run(sys.argv[2:])
++        if sys.argv[1:2]==["install-client"]:
++            from .client_install import run
++            return run(sys.argv[2:])
+         if sys.argv[1:2]==["native-config"]:
+diff --git a/benchmark32/client_configuration.py b/benchmark32/client_configuration.py
+index 6ed4f1b8de411758a29f7fa4676e5992900f5d18..3cc222c03310ed947d31a1b8dbbaaf2c40fbaf52 100644
+--- a/benchmark32/client_configuration.py
++++ b/benchmark32/client_configuration.py
+@@ -8,2 +8,3 @@ from .codex_wire import EDITION
+ from .config import verify_lock
++from .platform_checks import VERSION
+ 
+@@ -14,3 +15,3 @@ def make(binary,*,bwrap=None,bundle=None,proxy=None,dedicated=False,system="both
+         return str(p)
+-    base=dict(client="codex",binary=path(binary),version="0.177.4",request_bound=8,compact_tokens=180000)
++    base=dict(client="codex",binary=path(binary),version=VERSION,request_bound=8,compact_tokens=180000)
+     require(not (bwrap and bundle),"choose a single isolation method")
+@@ -19,2 +20,4 @@ def make(binary,*,bwrap=None,bundle=None,proxy=None,dedicated=False,system="both
+         require(not bundle and not bwrap,"Linux options on a Mac")
++    else:
++        require(not dedicated,"macOS option on Linux")
+     if bwrap:base["bwrap"]=path(bwrap)
+diff --git a/benchmark32/client_install.py b/benchmark32/client_install.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d9b417e9968006e71b2f65fb30a510b59c1e6a1
+--- /dev/null
++++ b/benchmark32/client_install.py
+@@ -0,0 +1,75 @@
++"""Offline installation of the versioned per-binary Codex archives, never a network installer."""
++from __future__ import annotations
++import argparse
++from contextlib import contextmanager
++import hashlib
++import os
++from pathlib import Path
++import shutil
++import tarfile
++import tempfile
++
++from courtkit.util import canonical, file_sha, require
++from .platform_checks import VERSION, official_binary, private_directory, target
++
++
++@contextmanager
++def member(archives,role):
++    spec=target()[role]
++    archive=archives/spec["archive"]
++    require(archive.is_file() and not archive.is_symlink(),"official_archive_missing")
++    with archive.open("rb") as stream:
++        require(hashlib.file_digest(stream,"sha256").hexdigest()==spec["archive_sha256"],"archive_digest_mismatch")
++        stream.seek(0)
++        with tarfile.open(fileobj=stream,mode="r:gz") as package:
++            items=package.getmembers()
++            require(len(items)==1 and items[0].isfile() and 0<items[0].size<=512*1024**2 and
++                    items[0].name==archive.name.removesuffix(".tar.gz"),"unexpected_archive_layout")
++            # Never use a path, mode, link or owner supplied by a member.
++            with package.extractfile(items[0]) as data:
++                yield data
++
++
++def verify_asset(archives,role,binary):
++    with member(archives,role) as data:
++        require(hashlib.file_digest(data,"sha256").hexdigest()==file_sha(binary),"archive_binary_mismatch")
++
++
++def install(archives,destination,proxy=False):
++    parent=private_directory(destination.absolute().parent)
++    dest=parent/destination.name
++    require(not dest.exists() and not dest.is_symlink(),"new_client_directory_required")
++    binaries={"cli":"codex"}
++    if proxy:
++        binaries["proxy"]="codex-responses-api-proxy"
++    pins={}
++    with tempfile.TemporaryDirectory(dir=parent,prefix=".dc5-install-") as stage:
++        for role,name in binaries.items():
++            path=Path(stage)/name
++            with member(archives,role) as data, path.open("xb") as out:
++                shutil.copyfileobj(data,out)
++                out.flush()
++                os.fsync(out.fileno())
++            path.chmod(0o500)
++            pins[role]=file_sha(official_binary(path,role))
++        # Publish only after all requested assets pass. An existing directory
++        # or file is never reused, even for identical bytes.
++        dest.mkdir(mode=0o700)
++        for name in binaries.values():
++            os.link(Path(stage)/name,dest/name)
++    return pins
++
++
++def run(argv):
++    from .config import verify_lock
++    cli=argparse.ArgumentParser(prog="bench.sh install-client",allow_abbrev=False,
++                                description="从已备好的官方单程序压缩包离线安装，不联网，不登录。")
++    cli.add_argument("--archives",type=Path,required=True)
++    cli.add_argument("--dest",type=Path,required=True,help="私有目录内的新子目录")
++    cli.add_argument("--with-proxy",action="store_true")
++    args=cli.parse_args(argv)
++    lock=verify_lock()
++    pins=install(args.archives,args.dest,args.with_proxy)
++    print(canonical(dict(status="installed",release=lock["release"],version=VERSION,
++                         sha256=pins,model_calls=0,authorized=False)))
++    return 0
+diff --git a/benchmark32/client_session.py b/benchmark32/client_session.py
+index 027da555eaaaa91c6eb7cd3b233a168018d5db8a..765682e4f1ce2eba2a31c1c57c7a72a034052a46 100644
+--- a/benchmark32/client_session.py
++++ b/benchmark32/client_session.py
+@@ -40,3 +40,4 @@ class Journal:
+                 self.path.parent.mkdir(exist_ok=True,parents=True,mode=0o700)
+-                require(self.path.parent.resolve().is_relative_to(self.home) and not self.path.exists(),
++                require(self.path.parent.resolve().is_relative_to(self.home) and not self.path.is_symlink()
++                        and not self.path.exists(),
+                         "nonempty session directory")
+diff --git a/benchmark32/codex_wire.py b/benchmark32/codex_wire.py
+index b6111164bf27aa951848ed024ed0289799b060b3..5e79de5ae6453216a1d6876c1e184dc409ea9660 100644
+--- a/benchmark32/codex_wire.py
++++ b/benchmark32/codex_wire.py
+@@ -18,2 +18,3 @@ from .models import Stop
+ from .network import WireIssue
++from .platform_checks import VERSION,linux_pair,official_binary
+ 
+@@ -21,4 +22,2 @@ EDITION="codex-direct-v1"
+ ENDPOINT="https://cf.api.fan/v1/responses"
+-CLI_LINUX="3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f"
+-AUTH_LINUX="3f7f09ba31ee6ed673176217a556a26a4432c452a95d3f090ee314678cc6bb4e"
+ CREDENTIALS={"PACKY_CODEX_API_KEY","PACKY_CODEX_004_API_KEY"}
+@@ -27,3 +26,3 @@ PASSIVE={"list_mcp_resources","list_mcp_resource_templates","read_mcp_resource"}
+ def freeze_wire(spec,model,kind):
+-    require(spec.get("wire")==EDITION and spec["version"]=="0.177.4" and
++    require(spec.get("wire")==EDITION and spec["version"]==VERSION and
+             set(model["params"])=={"reasoning_effort","max_output_tokens"} and
+@@ -40,11 +39,8 @@ def freeze_wire(spec,model,kind):
+             and os.access(proxy,os.X_OK),"insecure authenticator path")
+-    pin=file_sha(proxy)
++    pin=file_sha(official_binary(proxy,"proxy"))
+     if sys.platform=="linux":
+-        require(pin==AUTH_LINUX and file_sha(spec["binary"])==CLI_LINUX,
++        require(linux_pair(file_sha(spec["binary"]),pin,guest="linux_bundle" in spec),
+                 "expected verified official Linux client and authenticator")
+     else:
+-        from .mac_auth import signature
+         require(spec.get("dedicated_macos") is True,"trusted single-operator macOS host required")
+-        signature(proxy,"codex-responses-api-proxy")
+-        signature(spec["binary"],"codex")
+         result["dedicated_macos"]=True
+@@ -70,4 +66,5 @@ def bind(plan):
+                 require(route["url"]==ENDPOINT and not route["idem"] and
+-                        ((target.startswith("linux-") and profile["binary_sha256"]==CLI_LINUX
+-                         and profile["proxy_sha256"]==AUTH_LINUX)
++                        ((target in ("linux-userns-bwrap-v1","linux-no-nic-virtio-v1") and
++                          linux_pair(profile["binary_sha256"],profile["proxy_sha256"],local=False,
++                                     guest=target=="linux-no-nic-virtio-v1"))
+                          or (target=="darwin-seatbelt-v1" and profile.get("dedicated_macos") is True)),
+diff --git a/benchmark32/config.py b/benchmark32/config.py
+index 4c5d06c42b7ea45ea079ed6476d85ae76b136f6b..892856993aa64ce07a8e5801bdfda7782af2411b 100644
+--- a/benchmark32/config.py
++++ b/benchmark32/config.py
+@@ -16,3 +16,4 @@ KIT = tuple("courtkit/"+x+".py" for x in (
+     "receipt_copy schedule snapshot transport util runtime_overlay/__init__ runtime_overlay/transport runtime_overlay/native").split())
+-PINNED = KIT+("pilot004/__init__.py","pilot004/agents.py","pilot004/courtroom.py","bench.py","bench.sh")
++PINNED = KIT+("pilot004/__init__.py","pilot004/agents.py","pilot004/courtroom.py","bench.py","bench.sh",
++              "requirements.lock","dependencies.lock.json")
+ 
+diff --git a/benchmark32/doctor.py b/benchmark32/doctor.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0556fd1da6bd6cf8477ea6b3740eec13e78656c5
+--- /dev/null
++++ b/benchmark32/doctor.py
+@@ -0,0 +1,223 @@
++"""Offline environment acceptance. No case, model request, account, plan or authorization."""
++from __future__ import annotations
++
++import argparse
++from contextlib import closing
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++from types import SimpleNamespace
++
++from courtkit.util import atomic, canonical, exclusive, file_sha, IntegrityError, read, require
++from .platform_checks import LOCK, dependencies, host, official_binary, private_directory, scratch
++from .client_install import verify_asset
++from .models import Stop
++
++# Run a separate session while the parent holds the single-writer lock and a
++# live WAL connection. This is the supervisor's pass_fds contract, not a PID test.
++_CHILD = """
++import fcntl, os, sqlite3, sys
++fd = int(sys.argv[1])
++assert os.getpgrp() == os.getpid() and not os.isatty(0)
++assert os.path.samestat(os.fstat(fd), os.stat("writer.lock"))
++fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++with open("writer.lock","a+") as another:
++    try: fcntl.flock(another, fcntl.LOCK_EX | fcntl.LOCK_NB)
++    except BlockingIOError: pass
++    else: raise RuntimeError("lock was not exclusive")
++db = sqlite3.connect("file:check.db?mode=ro",uri=True)
++assert db.execute("SELECT json_extract(data,'$.unit.id') FROM meta WHERE id='plan'").fetchone() == ("probe",)
++db.close()
++print("ok")
++"""
++
++
++def child_env(folder):
++    return dict(PATH="/usr/bin:/bin", HOME=str(folder), TMPDIR=str(folder),
++                LANG="C.UTF-8" if sys.platform=="linux" else "en_US.UTF-8")
++
++
++def storage(work):
++    import sqlite3
++    from .conditions import disk_check
++    from .ledger import Ledger
++    disk_check(work)
++    plan = {"unit":{"id":"probe"}}
++    with tempfile.TemporaryDirectory(prefix="dc5-check-", dir=work) as path:
++        root = private_directory(path)
++        record = root/"receipt.json"
++        atomic(record, {"index":0})
++        os.link(record,root/"previous")
++        atomic(record, {"index":1})
++        require(read(root/"previous")=={"index":0} and read(record)=={"index":1}
++                and not record.stat().st_mode & 0o077, "unsafe_atomic_replace")
++        with exclusive(root/"writer.lock") as fd, closing(Ledger(root/"check.db",plan)) as db:
++            require(db.one("PRAGMA journal_mode")[0]=="wal" and db.one("PRAGMA synchronous")[0]==2
++                    and db.one("PRAGMA foreign_keys")[0]==1 and sqlite3.threadsafety>0, "sqlite_features_missing")
++            db.publish("probe","checkpoint",{"index":1})
++            job = subprocess.run([sys.executable,"-ISB","-X","utf8","-c",_CHILD,str(fd.fileno())],
++                env=child_env(root), cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
++                timeout=12, pass_fds=(fd.fileno(),), start_new_session=True)
++            require(job.returncode==0 and job.stdout.strip()==b"ok", "lock_session_or_wal_reader_failed")
++        with exclusive(root/"writer.lock"), closing(Ledger(root/"check.db",plan)) as db:
++            require(db.result("probe","checkpoint")=={"index":1} and db.one("PRAGMA quick_check")[0]=="ok",
++                    "checkpoint_reopen_failed")
++    return dict(sqlite=sqlite3.sqlite_version,wal=True,lock_handoff=True,checkpoint_reopen=True,
++                hard_link=True,atomic_replace=True,private_files=True)
++
++
++def mcp():
++    from .agent_api import Endpoint
++    from .mcp_server import VERSION, REVISIONS, TOOLS, deny, line, parse
++    bridge = Path(__file__).with_name("mcp_server.py")
++    messages = [
++        dict(id=1,method="initialize",params=dict(protocolVersion=REVISIONS[0])),
++        dict(method="notifications/initialized"),
++        dict(id=2,method="tools/list"),
++        dict(id=3,method="tools/call",params=dict(name="court_view",arguments=dict(window_id="probe")))]
++    wire = b"".join(line(dict(jsonrpc="2.0",**m)) for m in messages)
++    with scratch("court.",sockets=True) as tmp, closing(Endpoint(Path(tmp)/"link.sock")) as endpoint:
++        child = subprocess.run([sys.executable,"-ISB","-X","utf8",str(bridge),endpoint.server_address,endpoint.cap],
++                  env=child_env(tmp), cwd=tmp, input=wire, capture_output=True, timeout=12, check=True)
++        replies = [parse(raw) for raw in child.stdout.splitlines()]
++        require([m["id"] for m in replies]==[1,2,3] and
++                replies[0]["result"]["serverInfo"]==dict(name="court",version=VERSION) and
++                replies[1]["result"]["tools"]==TOOLS and replies[2]["result"]==deny("unauthorized"),
++                "mcp_bridge_check_failed")
++    return dict(transport="stdio",version=VERSION,tools=len(TOOLS),unassigned_window_denied=True)
++
++
++def native(args, work):
++    from . import LOCAL
++    from .agent_clients import freeze_client
++    from .agent_codex import Codex
++    from .client_configuration import make
++    from .ledger import Ledger
++    from .mcp_server import TOOLS, VERSION
++    from .models import Routes
++    require(args.codex is not None, "codex_required")
++    if sys.platform=="linux" and not args.linux_bundle:
++        require(Path("/usr/bin/python3").is_file() and Path("/usr/bin/ldd").is_file(),
++                "system_python_or_ldd_missing")
++    if sys.platform=="darwin":
++        require(all(os.access("/usr/bin/"+name,os.X_OK) for name in ("codesign","sandbox-exec")),
++                "mac_security_tools_missing")
++    spec=make(args.codex,bwrap=args.bwrap,bundle=args.linux_bundle,system="GPT")["GPT"]
++    if args.archives:
++        verify_asset(args.archives,"cli",Path(spec["binary"]))
++    route=Routes.offline("responses").routes["A"]
++    profile=freeze_client(spec,route.public(),LOCAL)
++    # An empty diagnostic ledger, no provider method, no active tool window.
++    # The only app-server calls are initialize, initialized and status discovery.
++    with tempfile.TemporaryDirectory(dir=work) as path, closing(
++            Ledger(Path(path)/"probe.db",{"unit":{"id":"probe"}})) as db:
++        provider=SimpleNamespace(route=route,gw=SimpleNamespace(db=db))
++        with closing(Codex(profile,provider)) as client:
++            status=client.ask("mcpServerStatus/list",{})
++            require(not status.get("nextCursor") and len(status["data"])==1, "unexpected_mcp_servers")
++            row=status["data"][0]
++            require(row["name"]=="court" and row["serverInfo"]["version"]==VERSION and
++                    row.get("toolsError") is None and
++                    {k:v["inputSchema"] for k,v in row["tools"].items()}==
++                    {tool["name"]:tool["inputSchema"] for tool in TOOLS}, "client_mcp_schema_mismatch")
++    return profile
++
++
++def proxy(args, profile):
++    import ssl
++    binary=official_binary(args.responses_proxy.resolve(strict=True),"proxy")
++    if args.archives:
++        verify_asset(args.archives,"proxy",binary)
++    from .linux_auth import TEST
++    if sys.platform=="linux":
++        from .official_link import Private as Holder, system_ca
++        require(ssl.create_default_context(cafile=str(system_ca())).get_ca_certs(),"proxy_tls_roots_missing")
++    else:
++        from .mac_auth import Dedicated as Holder
++    require(ssl.create_default_context().get_ca_certs(),"tls_roots_missing")
++    pin=file_sha(binary)
++    frozen=dict(profile,proxy_sha256=pin,responses_proxy=str(binary),dedicated_macos=args.dedicated_macos)
++    # The existing test-only helper rejects any value other than its built-in
++    # literal and selects a private echo target at boot. No HTTP POST is made.
++    with scratch("private-auth-") as folder, closing(Holder(Path(folder),frozen,test=True)) as holder:
++        holder.boot()
++        holder.arm(TEST.decode("ascii"))
++    return dict(proxy_sha256=pin,mode="isolated-startup",tls_roots=True)
++
++
++def parser():
++    cli=argparse.ArgumentParser(prog="bench.sh doctor",allow_abbrev=False,
++        description="仅核验本机环境、隔离和工具发现，不读账户或发起模型请求。")
++    cli.add_argument("--profile",choices=("core","native","formal"),default="core",
++                     help="核心环境，另加原生客户端，或再加官方代理的隔离自检")
++    cli.add_argument("--release",action="store_true",help="要求发行锁及参考 Python 3.12")
++    cli.add_argument("--work-dir",type=Path,default=Path.cwd(),help="与实验输出同卷的现有私有目录")
++    cli.add_argument("--codex",type=Path)
++    cli.add_argument("--archives",type=Path,help="另核对官方 tar.gz 包与安装程序是否一致")
++    isolation=cli.add_mutually_exclusive_group()
++    isolation.add_argument("--bwrap",type=Path)
++    isolation.add_argument("--linux-bundle",type=Path)
++    cli.add_argument("--responses-proxy",type=Path)
++    cli.add_argument("--dedicated-macos",action="store_true")
++    return cli
++
++
++def run(argv):
++    args=parser().parse_args(argv)
++    checks={}
++    report=dict(profile=args.profile,checks=checks,authorized=False,model_calls=0,python=sys.version.split()[0],
++                reference_python=sys.version_info[:2]==(3,12),release_checked=False)
++    stage="environment"
++    try:
++        require(os.environ.get("COURTROOM_TEST_SANDBOX")=="1" and sys.flags.isolated and
++                sys.flags.no_site and sys.flags.utf8_mode and sys.dont_write_bytecode,"use_bench_launcher")
++        require(args.profile=="formal" or not (args.responses_proxy or args.dedicated_macos),"proxy_options_require_formal_profile")
++        if args.profile=="formal":
++            require(args.responses_proxy is not None,"responses_proxy_required")
++            require(args.dedicated_macos==(sys.platform=="darwin"),"dedicated_macos_flag_mismatch")
++        require(args.profile!="core" or not (args.codex or args.archives or args.bwrap or args.linux_bundle),
++                "native_options_require_native_profile")
++        checks[stage]=dict(host(),kernel=os.uname().release,filesystem_encoding=sys.getfilesystemencoding())
++        stage="dependencies"
++        lock=dependencies()
++        require(sys.implementation.name=="cpython" and sys.version_info>=(3,11),"unsupported_python")
++        if args.release or args.profile=="formal":
++            require(report["reference_python"],"reference_python_3_12_required")
++        checks[stage]=dict(lock_sha256=file_sha(LOCK),python_packages=lock["python"]["third_party"],
++                           requirements_sha256=file_sha(LOCK.with_name("requirements.lock")))
++        stage="release"
++        from .config import ROOT, runtime_pin, verify_lock
++        release_file=ROOT/"LOCK.json"
++        require(not release_file.is_symlink(),"unsafe_release_lock")
++        if args.release or release_file.exists():
++            require(release_file.is_file(),"release_lock_missing")
++            release=verify_lock()
++            report["release_checked"]=True
++            checks[stage]=dict(id=release["release"],runtime=release["runtime"])
++        else:
++            checks[stage]=dict(id=None,runtime=runtime_pin())
++        stage="storage"
++        work=private_directory(args.work_dir.absolute())
++        checks[stage]=storage(work)
++        stage="mcp"
++        checks[stage]=mcp()
++        if args.profile!="core":
++            stage="native"
++            profile=native(args,work)
++            checks[stage]={k:profile[k] for k in ("sandbox","version","binary_sha256","bwrap_sha256",
++                           "bridge_python_sha256","linux_pin") if k in profile}
++            checks[stage].update(mcp_schema_verified=True,archive_checked=bool(args.archives))
++        if args.profile=="formal":
++            stage="proxy"
++            checks[stage]=proxy(args,profile)
++    except Exception as error:
++        # Third-party errors may contain configuration text or private paths.
++        reason=error.cause if isinstance(error,Stop) else type(error).__name__
++        if isinstance(error,IntegrityError):
++            reason=str(error)
++        print(canonical(dict(report,status="blocked",failed_check=stage,reason=reason)))
++        return 3
++    print(canonical(dict(report,status="passed")))
++    return 0
+diff --git a/benchmark32/hearing.py b/benchmark32/hearing.py
+index bac3a0a5b86dd7b8149868570f1c1a75e5180523..a59871f604b84c2fd9c26bebabeea98f0572dadf 100644
+--- a/benchmark32/hearing.py
++++ b/benchmark32/hearing.py
+@@ -65,4 +65,5 @@ def process(gateway,source,room,run,*,batch=True,replay=False,observe=None):
+         gate(gateway.pool.routing,plan,c)
+-    command = [sys.executable,"-I","-S","-B",str(KIT/"worker.py"),c,run,plan["kind"],"batch" if batch else "single"]
+-    env = dict(PATH="/usr/bin:/bin",LANG="en_US.UTF-8",HOME=str(room/"home"),TMPDIR=str(room/"tmp"))
++    command = [sys.executable,"-I","-S","-B","-X","utf8",str(KIT/"worker.py"),c,run,plan["kind"],"batch" if batch else "single"]
++    env = dict(PATH="/usr/bin:/bin",LANG="C.UTF-8" if sys.platform=="linux" else "en_US.UTF-8",
++               HOME=str(room/"home"),TMPDIR=str(room/"tmp"))
+     transcript = []
+diff --git a/benchmark32/ledger.py b/benchmark32/ledger.py
+index 5539a7ae575bb2748c9b496e0c3747ce287c64b4..42aaf63ddcbaa517107873fcdfee0253ef8fe73b 100644
+--- a/benchmark32/ledger.py
++++ b/benchmark32/ledger.py
+@@ -62,5 +62,19 @@ class Ledger:
+         self.stripes = [threading.RLock() for _ in range(257)]
+-        self.db = sqlite3.connect(self.path,check_same_thread=False,timeout=30)
++        # Preserve the transaction semantics of the reference interpreter.
++        options = ({"autocommit":sqlite3.LEGACY_TRANSACTION_CONTROL}
++                   if hasattr(sqlite3,"LEGACY_TRANSACTION_CONTROL") else {})
++        self.db = sqlite3.connect(self.path,check_same_thread=False,timeout=30,**options)
++        try:
++            self._initialize(plan)
++        except BaseException:
++            self.db.close()
++            raise
++
++    def _initialize(self,plan):
+         self.db.row_factory = sqlite3.Row
+-        self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"+DDL)
++        require(sqlite3.threadsafety>0 and self.one("PRAGMA journal_mode=WAL")[0]=="wal",
++                "thread-safe SQLite with WAL required")
++        self.db.executescript("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"+DDL)
++        require(self.one("PRAGMA synchronous")[0]==2 and self.one("PRAGMA foreign_keys")[0]==1,
++                "SQLite durability policy unavailable")
+         with self.lock,self.db:
+diff --git a/benchmark32/linux_auth.py b/benchmark32/linux_auth.py
+index b8e0fec27b848ce230aabf3173f63700c84141e7..11b750add2963d639c253c6c463e1c5933739261 100644
+--- a/benchmark32/linux_auth.py
++++ b/benchmark32/linux_auth.py
+@@ -132,3 +132,3 @@ def run():
+         try:proc.wait(timeout=2)
+-        except subprocess.TimeoutExpired:proc.kill()
++        except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=2)
+ 
+diff --git a/benchmark32/linux_client.py b/benchmark32/linux_client.py
+index d0d34459da39087d8e3fe3ae350f4eede36cebf5..b69833da578b9277ea94169532c3e8794943a0b1 100644
+--- a/benchmark32/linux_client.py
++++ b/benchmark32/linux_client.py
+@@ -36,2 +36,5 @@ $B poweroff -f
+ def freeze(config):
++    from .platform_checks import host
++    import sys
++    require(sys.platform=="linux" and host()["cpu"]=="x86_64","guest_requires_linux_x86_64")
+     root=Path(config["linux_bundle"])
+diff --git a/benchmark32/linux_native.py b/benchmark32/linux_native.py
+index 8e408fcd83431b28fd1943a5bbc249fa54968d97..6e226afa6cbf76173d48509aa575b58f54a65fe9 100644
+--- a/benchmark32/linux_native.py
++++ b/benchmark32/linux_native.py
+@@ -32,3 +32,3 @@ def inside(probe):
+     check({i for _,i in socket.if_nameindex()}=={"lo"})
+-    check(not any(name in os.environ for name in ("ARK_API_KEY","OPENAI_API_KEY","PACKY_API_KEY","PACKY_CODEX_004_API_KEY")))
++    check(not any(name.endswith(("_API_KEY","_TOKEN")) for name in os.environ))
+     check(not any(Path(p).exists() for p in ("/cases","/studies","/etc/shadow","/root","/bin/sh","/run","/usr/bin/env")))
+@@ -67,3 +67,2 @@ def binaries(path):
+     """Only trusted distribution Python and its direct runtime. No user prefix or site-packages."""
+-    import sysconfig
+     from courtkit.util import require
+@@ -71,9 +70,18 @@ def binaries(path):
+     py=Path("/usr/bin/python3").resolve(strict=True)
+-    require(py.is_relative_to("/usr/bin") and py.stat().st_uid==0 and not py.stat().st_mode&0o022,
+-            "system bridge Python required")
++    ldd=Path("/usr/bin/ldd").resolve(strict=True)
++    for tool in (py,ldd):
++        require(tool.is_relative_to("/usr/bin") and tool.is_file() and tool.stat().st_uid==0
++                and os.access(tool,os.X_OK) and not tool.stat().st_mode&0o6022,"trusted system Python and ldd required")
++    # Discover the actual distro's extension library closure, including TLS
++    # dependencies of http.server and subprocess dependencies of the auth bridge.
+     result=subprocess.run([str(py),"-ISB","-c",
+-        'import sysconfig,sys;assert sys.version_info >= (3,9); print(sysconfig.get_path("stdlib"))'],
++        'import sysconfig,sys,json,http.server,socketserver,select,subprocess,struct,threading;'
++        'assert sys.version_info >= (3,9);'
++        'print(json.dumps([sysconfig.get_path("stdlib"),'
++        'sorted({m.__file__ for m in sys.modules.values() if str(getattr(m,"__file__","")).endswith(".so")})]))'],
+         capture_output=True,text=True,env=env,check=True,timeout=6)
+-    lib=Path(result.stdout.strip()).resolve(strict=True)
+-    require(re.fullmatch(r"/usr/lib(64)?/python3\.[0-9]+",str(lib)) and lib.stat().st_uid==0,
++    directory,extensions=json.loads(result.stdout)
++    lib=Path(directory).resolve(strict=True)
++    require(re.fullmatch(r"/usr/lib(64)?/python3\.[0-9]+",str(lib)) and lib.stat().st_uid==0
++            and not lib.stat().st_mode&0o022,
+             "untrusted Python library")
+@@ -82,8 +90,10 @@ def binaries(path):
+     ext=lib/"lib-dynload"
+-    for prefix in ("_socket","select","_json","_struct","math","array","_opcode","binascii","fcntl",
+-                   "zlib","_bz2","_lzma","_posixsubprocess","_random","_typing","_bisect","_heapq"):
+-        targets.extend(ext.glob(prefix+".*.so"))
++    for location in extensions:
++        extension=Path(location).resolve(strict=True)
++        require(extension.parent==ext and extension.stat().st_uid==0 and
++                not extension.stat().st_mode&0o022,"untrusted bridge extension")
++        targets.append(extension)
+     for binary in targets:
+-        report=subprocess.run(["/usr/bin/ldd",str(binary)],capture_output=True,text=True,env=env,timeout=6)
+-        require("not found" not in report.stdout,"incomplete bridge dependencies")
++        report=subprocess.run([str(ldd),str(binary)],capture_output=True,text=True,env=env,timeout=6)
++        require(report.returncode==0 and "not found" not in report.stdout+report.stderr,"incomplete bridge dependencies")
+         for location in re.findall(r"(?:=>\s+|^\s*)(/[^\s]+)\s+\(",report.stdout,re.M):
+@@ -115,3 +125,3 @@ def invocation(binary,wd,exe=None,probe=False):
+ def freeze(config):
+-    import tempfile
++    from .platform_checks import executable,scratch
+     from courtkit.util import require,file_sha
+@@ -120,8 +130,5 @@ def freeze(config):
+     if not selected:raise Stop("linux_bwrap_missing")
+-    binary=Path(selected)
+-    require(binary.is_absolute() and binary.is_file() and os.access(binary,os.X_OK)
+-            and not binary.stat().st_mode&0o6022,"expected pinned non-setuid bubblewrap")
+-    binary=binary.resolve()
++    binary=executable(selected)
+     try:
+-        with tempfile.TemporaryDirectory(prefix="dcprobe-",dir="/dev/shm" if Path("/dev/shm").is_dir() else None) as folder:
++        with scratch("dcprobe-",sockets=True) as folder:
+             wd=Path(folder)
+@@ -151,3 +158,4 @@ class Native:
+         work,relay=self.work,self.relay
+-        require(profile["sandbox"]==MODE and file_sha(profile["bwrap"])==profile["bwrap_sha256"] and
++        from .platform_checks import executable
++        require(profile["sandbox"]==MODE and file_sha(executable(profile["bwrap"]))==profile["bwrap_sha256"] and
+                 self.paths["python"]==profile["bridge_python"] and
+diff --git a/benchmark32/mac_auth.py b/benchmark32/mac_auth.py
+index 9ea0c9a44e226316408a8313949836c1dde3c8c6..ace56c16f2ea836af17f7d9fe1a47c424908bbd7 100644
+--- a/benchmark32/mac_auth.py
++++ b/benchmark32/mac_auth.py
+@@ -68,3 +68,3 @@ def watch():
+         try:p.wait(3)
+-        except subprocess.TimeoutExpired:p.kill()
++        except subprocess.TimeoutExpired:p.kill();p.wait(timeout=3)
+ 
+@@ -121,3 +121,6 @@ class Dedicated:
+             self.proc.stdout.close()
+-            self.proc.wait(timeout=6)
++            try:self.proc.wait(timeout=6)
++            except subprocess.TimeoutExpired:
++                from .unit_guard import terminate
++                terminate(self.proc)
+ 
+diff --git a/benchmark32/official_link.py b/benchmark32/official_link.py
+index 18f6c375922e46df49bf5677d2c6a9106e6c2724..e8f48c434507d2694e407e9911339d46abd6b941 100644
+--- a/benchmark32/official_link.py
++++ b/benchmark32/official_link.py
+@@ -14,3 +14,2 @@ import struct
+ import subprocess
+-import tempfile
+ import threading
+@@ -20,3 +19,4 @@ from . import LIVE
+ from .capacity import MAX_RESPONSE
+-from .codex_wire import EDITION,AUTH_LINUX,ENDPOINT,from_sse,CREDENTIALS
++from .codex_wire import EDITION,ENDPOINT,from_sse,CREDENTIALS
++from .platform_checks import linux_pair,scratch,executable
+ from .linux_client import Guest,BOOT,send,receive
+@@ -26,5 +26,18 @@ from .network import remaining,WireIssue,classify
+ 
+-CERT=Path("/etc/ssl/certs/ca-certificates.crt")
++CERT=Path("/etc/ssl/certs/ca-certificates.crt")  # Fixed path inside the isolated helper.
++CA_SOURCES=(CERT,Path("/etc/pki/tls/certs/ca-bundle.crt"),
++            Path("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"),Path("/etc/ssl/cert.pem"))
+ HOSTS=b"127.0.0.1 localhost cf.api.fan\n"
+ 
++def system_ca():
++    """Bind a root-managed system bundle. Never consult a caller's SSL_CERT_FILE."""
++    for candidate in CA_SOURCES:
++        if not candidate.is_file():
++            continue
++        path=candidate.resolve(strict=True)
++        require(path.is_relative_to("/etc") and all(p.stat().st_uid==0 and not p.stat().st_mode&0o022
++                for p in (path,*path.parents)),"unsafe_system_ca_bundle")
++        return path
++    raise Stop("system_ca_bundle_missing")
++
+ class Private(Guest):
+@@ -49,3 +62,3 @@ class Private(Guest):
+             m.file("etc/hosts",HOSTS)
+-            m.file("etc/ssl/certs/ca-certificates.crt",CERT.read_bytes())
++            m.file("etc/ssl/certs/ca-certificates.crt",system_ca().read_bytes())
+             m.file("timing_wire.py",Path(__file__).with_name("timing_wire.py").read_bytes())
+@@ -60,5 +73,6 @@ class Private(Guest):
+         p=self.profile
+-        require(file_sha(p["bwrap"])==p["bwrap_sha256"] and file_sha(p["bridge_python"])==p["bridge_python_sha256"],
++        require(file_sha(executable(p["bwrap"]))==p["bwrap_sha256"] and file_sha(p["bridge_python"])==p["bridge_python_sha256"],
+                 "auth isolation changed")
+         py,lib,files=binaries(p["bwrap"])
++        require(py==p["bridge_python"],"auth bridge changed")
+         prefix=Path(__file__).resolve().parent
+@@ -66,3 +80,3 @@ class Private(Guest):
+         hosts.write_bytes(HOSTS)
+-        files.update({"/auth":str(exe),"/etc/hosts":str(hosts),str(CERT):str(CERT),str(lib):str(lib),
++        files.update({"/auth":str(exe),"/etc/hosts":str(hosts),str(CERT):str(system_ca()),str(lib):str(lib),
+                       "/timing_wire.py":str(prefix/"timing_wire.py"),"/control.py":str(prefix/"linux_auth.py"),"/linux_guest.py":str(prefix/"linux_guest.py")})
+@@ -75,2 +89,5 @@ class Private(Guest):
+         for dst,src in files.items():argv.extend(["--ro-bind",src,dst])
++        for folder in ("site-packages","dist-packages"):
++            if (lib/folder).is_dir():
++                argv.extend(["--tmpfs",str(lib/folder),"--remount-ro",str(lib/folder)])
+         argv+=["--remount-ro","/","--chdir","/","--",py,"-ISB","/control.py","native",os.readlink("/proc/self/ns/net")]
+@@ -90,3 +107,5 @@ class Private(Guest):
+         exe=Path(p["responses_proxy"])
+-        require(file_sha(exe)==p["proxy_sha256"]==AUTH_LINUX,"different authentication binary")
++        require(file_sha(executable(exe))==p["proxy_sha256"] and
++                linux_pair(p["binary_sha256"],p["proxy_sha256"],guest=p["sandbox"]=="linux-no-nic-virtio-v1"),
++                "different authentication binary")
+         if p["sandbox"]=="linux-no-nic-virtio-v1":
+@@ -231,3 +250,3 @@ class Access:
+             if holder is None:
+-                folder=tempfile.TemporaryDirectory(prefix="private-auth-",dir="/dev/shm" if Path("/dev/shm").is_dir() else None)
++                folder=scratch("private-auth-")
+                 if profile["sandbox"]=="darwin-seatbelt-v1":
+diff --git a/benchmark32/platform_checks.py b/benchmark32/platform_checks.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b916bb061079e7bbc6cac2ada3bfc482fdece7aa
+--- /dev/null
++++ b/benchmark32/platform_checks.py
+@@ -0,0 +1,120 @@
++"""Local host checks shared by the launcher, native adapters and offline doctor."""
++from __future__ import annotations
++import os
++from pathlib import Path
++import stat
++import sys
++import tempfile
++
++from courtkit.util import file_sha, read, require
++
++LOCK = Path(__file__).resolve().parents[1] / "dependencies.lock.json"
++VERSION = "0.177.4"
++
++
++def dependencies():
++    data = read(LOCK)
++    require(data["schema"] == 1 and data["python"]["third_party"] == [] and
++            data["python"]["reference"] == "3.12" and data["codex"]["version"] == VERSION and
++            set(data["codex"]["targets"]) == {system+"-"+cpu for system in ("linux","darwin")
++                                              for cpu in ("x86_64","arm64")}, "dependency_lock_mismatch")
++    for cpu in ("x86_64","arm64"):
++        for role,identifier in (("cli","codex"),("proxy","codex-responses-api-proxy")):
++            mac=data["codex"]["targets"]["darwin-"+cpu][role]
++            require(mac["team_id"]=="2DC432GLL2" and mac["identifier"]==identifier, "signature_policy_mismatch")
++    return data
++
++
++def arch(name):
++    machine = {"amd64":"x86_64", "aarch64":"arm64"}.get(name.lower(), name.lower())
++    require(machine in ("x86_64","arm64"), "unsupported_architecture")
++    return machine
++
++
++def host():
++    require(sys.platform in ("darwin","linux") and sys.maxsize > 2**32 and sys.byteorder == "little",
++            "unsupported_platform")
++    cpu = native = arch(os.uname().machine)
++    if sys.platform == "darwin" and cpu == "x86_64":
++        # uname reports the interpreter architecture under Rosetta.
++        import ctypes
++        value = ctypes.c_int()
++        length = ctypes.c_size_t(ctypes.sizeof(value))
++        if ctypes.CDLL(None).sysctlbyname(b"sysctl.proc_translated",ctypes.byref(value),
++                                         ctypes.byref(length),None,0) == 0 and value.value == 1:
++            native = "arm64"
++    return dict(system=sys.platform, cpu=native, python_cpu=cpu, translated=cpu!=native)
++
++
++def target():
++    machine = host()
++    return dependencies()["codex"]["targets"][machine["system"]+"-"+machine["cpu"]]
++
++
++def linux_pair(cli, proxy, *, local=True, guest=False):
++    """Offline replay may inspect another host, but may never mix architectures."""
++    if local and sys.platform != "linux":
++        return False
++    cpus = (host()["cpu"],) if local else ("arm64","x86_64")
++    targets = dependencies()["codex"]["targets"]
++    return any((not guest or cpu == "x86_64") and
++               cli == targets["linux-"+cpu]["cli"]["executable_sha256"] and
++               proxy == targets["linux-"+cpu]["proxy"]["executable_sha256"] for cpu in cpus)
++
++
++def executable(path):
++    p = Path(path)
++    require(p.is_absolute() and p.is_file() and os.access(p,os.X_OK), "missing_executable")
++    p = p.resolve(strict=True)
++    metadata = p.stat()
++    require(metadata.st_uid in (0,os.geteuid()) and not metadata.st_mode & 0o6022,
++            "unsafe_executable_permissions")
++    return p
++
++
++def official_binary(path, role):
++    """Authenticate Linux bytes by target and macOS code by signing identity."""
++    binary = executable(path)
++    spec = target()[role]
++    if sys.platform == "linux":
++        require(file_sha(binary) == spec["executable_sha256"], "linux_"+role+"_digest_mismatch")
++    else:
++        from .mac_auth import signature
++        signature(binary,spec["identifier"])
++        # The two pinned Mac archives each ship a thin 64-bit Mach-O.
++        with binary.open("rb") as stream:
++            header = stream.read(8)
++        expected = {"x86_64":0x01000007, "arm64":0x0100000c}[host()["cpu"]]
++        require(header[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(header[4:],"little") == expected,
++                "mac_"+role+"_architecture_mismatch")
++    return binary
++
++
++def private_directory(path):
++    p = Path(path)
++    require(p.is_absolute() and p.is_dir() and not p.is_symlink() and
++            p.stat().st_uid == os.geteuid() and not p.stat().st_mode & 0o077 and
++            os.access(p,os.W_OK | os.X_OK), "private_directory_required")
++    return p.resolve(strict=True)
++
++
++def scratch(prefix, *, sockets=False):
++    """Use a private child of a trusted temp directory. Never assume /dev/shm is executable."""
++    custom = os.environ.get("DC5_TMPDIR")
++    if custom:
++        base = private_directory(custom)
++    else:
++        base = Path(tempfile.gettempdir()).resolve(strict=True)
++        info = base.stat()
++        require(info.st_uid in (0,os.geteuid()) and
++                (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX), "unsafe_temporary_root")
++    folder = tempfile.TemporaryDirectory(prefix=prefix,dir=base)
++    try:
++        work = private_directory(folder.name)
++        if sockets:
++            limit = 103 if sys.platform == "darwin" else 107
++            require(len(os.fsencode(work/"relay.sock")) <= limit, "shorter_DC5_TMPDIR_required")
++    except BaseException:
++        folder.cleanup()
++        raise
++    return folder
+diff --git a/benchmark32/supervise.py b/benchmark32/supervise.py
+index 20f3c7a4b23e0fda2c1ffe6b20a7f29105b1ed24..95302a42b84d1041ad468e6ca4b56228481a1dd7 100644
+--- a/benchmark32/supervise.py
++++ b/benchmark32/supervise.py
+@@ -11,2 +11,3 @@ from courtkit.util import atomic,read,canonical,digest,require,exclusive
+ from .config import ROOT
++from .platform_checks import private_directory
+ from . import LIVE
+@@ -16,3 +17,3 @@ def command(action,home,inputs,plan,opts):
+     if "study" in plan:action="_study"+action
+-    args = [sys.executable,"-I","-S","-B",str(ROOT/"bench.py"),action,
++    args = [sys.executable,"-I","-S","-B","-X","utf8",str(ROOT/"bench.py"),action,
+             "--output",str(home.parent.parent),"--experiment",plan["experiment"],
+@@ -26,3 +27,3 @@ def launch(home,inputs,plan,opts):
+     home.mkdir(mode=0o700,parents=True,exist_ok=True)
+-    require(not home.is_symlink(),"invalid work directory")
++    private_directory(home.absolute())
+     with exclusive(home/"supervisor.lock") as fd:
+@@ -47,3 +48,3 @@ def monitor(home,inputs,plan,opts,fd):
+     import fcntl
+-    require(fd is not None and os.path.samestat(os.fstat(fd),os.stat(home/"supervisor.lock")),"unowned supervisor")
++    require(fd is not None and os.path.samestat(os.fstat(fd),os.lstat(home/"supervisor.lock")),"unowned supervisor")
+     fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+@@ -90,3 +91,6 @@ def monitor(home,inputs,plan,opts,fd):
+                     child.terminate()
+-                    child.wait(timeout=30)
++                    try:child.wait(timeout=30)
++                    except subprocess.TimeoutExpired:
++                        child.kill()
++                        child.wait(timeout=5)
+                 update(state="interrupted")
+diff --git a/benchmark32/unit_guard.py b/benchmark32/unit_guard.py
+index 296f482c3e54398d1f759c01ddb61ca27527dd5e..4f3570dd3ad4294653f3d5a53809910013b132ee 100644
+--- a/benchmark32/unit_guard.py
++++ b/benchmark32/unit_guard.py
+@@ -11,3 +11,3 @@ import threading
+ import time
+-from courtkit.util import atomic,read,require,digest,file_sha,exclusive
++from courtkit.util import atomic,read,require,digest,file_sha,exclusive,lock_file
+ from . import LOCAL,LIVE
+@@ -67,3 +67,3 @@ class Gate:
+             for i in range(self.n):
+-                fd=(self.path/str(i)).open("a+b")
++                fd=lock_file(self.path/str(i))
+                 try:
+@@ -72,2 +72,5 @@ class Gate:
+                     fd.close()
++                except BaseException:
++                    fd.close()
++                    raise
+                 else:
+@@ -113,3 +116,3 @@ class Clock:
+ 
+-def terminate(job):
++def terminate(job,grace=3):
+     if job.poll() is not None:
+@@ -117,12 +120,13 @@ def terminate(job):
+     # PID is our unreaped session leader, never take a PID from a file.
+-    require(os.getpgid(job.pid)==job.pid and job.pid!=os.getpgrp(),"unexpected unit process group")
+     try:
++        require(os.getpgid(job.pid)==job.pid and job.pid!=os.getpgrp(),"unexpected unit process group")
+         os.killpg(job.pid,signal.SIGTERM)
+-        job.wait(timeout=3)
++        # Keep our own leader unreaped through escalation. Waiting on the
++        # leader alone leaves grandchildren which ignore TERM holding pipes
++        # and locks, and reaping it early permits PID reuse.
++        time.sleep(grace)
++        os.killpg(job.pid,signal.SIGKILL)
+     except ProcessLookupError:
+-        job.wait(timeout=3)
+-    except subprocess.TimeoutExpired:
+-        try:os.killpg(job.pid,signal.SIGKILL)
+-        except ProcessLookupError:pass
+-        job.wait(timeout=3)
++        pass
++    job.wait(timeout=3)
+ 
+diff --git a/courtkit/util.py b/courtkit/util.py
+index e8d60d98f0cc0614c88065d3882eddd496b2484e..4f3fe5eb5a1a7ec62b1fe4f58ac85f00226bcb48 100644
+--- a/courtkit/util.py
++++ b/courtkit/util.py
+@@ -9,2 +9,3 @@ import os
+ from pathlib import Path
++import stat
+ import tempfile
+@@ -77,2 +78,17 @@ def atomic(path, data):
+ 
++def lock_file(path):
++    """A private regular file, never a link, FIFO, device or another user's lock."""
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
++    try:
++        info = os.fstat(fd)
++        require(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.geteuid()
++                and not info.st_mode & 0o077 and os.path.samestat(info,path.lstat()),"unsafe lock file")
++        return os.fdopen(fd,"a+b")
++    except BaseException:
++        os.close(fd)
++        raise
++
++
+ @contextlib.contextmanager
+@@ -80,5 +96,3 @@ def exclusive(path):
+     """A live lock wins over a stale PID, even if the last heartbeat is late."""
+-    path = Path(path)
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    with path.open("a+") as f:
++    with lock_file(path) as f:
+         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+diff --git a/dependencies.lock.json b/dependencies.lock.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e67f78b8872616df8f31f8d934cf96836dd38ac
+--- /dev/null
++++ b/dependencies.lock.json
+@@ -0,0 +1,100 @@
++{
++  "schema": 1,
++  "python": {
++    "implementation": "CPython",
++    "reference": "3.12",
++    "minimum": "3.11",
++    "reference_tested": "3.12.11",
++    "third_party": []
++  },
++  "host": {
++    "shared": [
++      "POSIX sh",
++      "UTF-8",
++      "flock",
++      "hard links",
++      "atomic replace",
++      "directory fsync",
++      "AF_UNIX",
++      "IPv4 loopback",
++      "SQLite WAL, JSON and foreign keys",
++      "TLS trust roots for formal use"
++    ],
++    "linux": [
++      "non-setuid bubblewrap with --disable-userns",
++      "user, net, mount, PID and IPC namespaces",
++      "/proc",
++      "/usr/bin/python3 >=3.9",
++      "/usr/bin/ldd",
++      "root-managed system CA bundle in /etc/ssl or /etc/pki for formal use"
++    ],
++    "darwin": [
++      "/usr/bin/sandbox-exec",
++      "/usr/bin/codesign",
++      "dedicated macOS host for formal proxy"
++    ]
++  },
++  "codex": {
++    "version": "0.177.4",
++    "release": "https://github.com/openai/codex/releases/tag/rust-v0.177.4",
++    "release_id": 479869332,
++    "targets": {
++      "linux-x86_64": {
++        "cli": {
++          "archive": "codex-x86_64-unknown-linux-musl.tar.gz",
++          "archive_sha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c",
++          "executable_sha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
++          "sigstore_sha256": "cdd511b5181e1d020b4812246373a2780d368ef606eff0b362006868d520b2d3"
++        },
++        "proxy": {
++          "archive": "codex-responses-api-proxy-x86_64-unknown-linux-musl.tar.gz",
++          "archive_sha256": "1cbbfe107bbb3c91341e10b958c0827812d73df9988fd9a671adc2f374623ce2",
++          "executable_sha256": "3f7f09ba31ee6ed673176217a556a26a4432c452a95d3f090ee314678cc6bb4e",
++          "sigstore_sha256": "565e46ba195c681b91fe03b8a25da5141eaf4a9fac374226402c72c373029405"
++        }
++      },
++      "linux-arm64": {
++        "cli": {
++          "archive": "codex-aarch64-unknown-linux-musl.tar.gz",
++          "archive_sha256": "191243322a421a9d6004051abae7258438566b726ac748d91a10c6aaf01bfeff",
++          "executable_sha256": "8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5",
++          "sigstore_sha256": "a2e4e0909bd87fd72f951df041c6ca23826fa2dccfa67af632f31a33a53761cf"
++        },
++        "proxy": {
++          "archive": "codex-responses-api-proxy-aarch64-unknown-linux-musl.tar.gz",
++          "archive_sha256": "f9af38fd1f7e7a4c90642d388057144e6894f328e92b26c38ac5bd53c0a421f3",
++          "executable_sha256": "dfdfc70b64c4ae11babe5a401b5429672eb3832139fe91a4dc95c746ffd549c6",
++          "sigstore_sha256": "16729a1579d274bf8007b0c64e4c3ef33175dad104b2913cdf0c64fbdf5bef59"
++        }
++      },
++      "darwin-x86_64": {
++        "cli": {
++          "archive": "codex-x86_64-apple-darwin.tar.gz",
++          "archive_sha256": "9e1e400b020b294c79b3b4ea9a29a7c55a87c7ad6a8d242cbda2ecb9a51a139d",
++          "team_id": "2DC432GLL2",
++          "identifier": "codex"
++        },
++        "proxy": {
++          "archive": "codex-responses-api-proxy-x86_64-apple-darwin.tar.gz",
++          "archive_sha256": "00121f2acea1fc4499633f7a2767ca632c948a5e551903fe0643bcc23947d471",
++          "team_id": "2DC432GLL2",
++          "identifier": "codex-responses-api-proxy"
++        }
++      },
++      "darwin-arm64": {
++        "cli": {
++          "archive": "codex-aarch64-apple-darwin.tar.gz",
++          "archive_sha256": "3e43ec65bf306ff632639c68dda3be8569abae488898e5ac32fd33ddaf0338f1",
++          "team_id": "2DC432GLL2",
++          "identifier": "codex"
++        },
++        "proxy": {
++          "archive": "codex-responses-api-proxy-aarch64-apple-darwin.tar.gz",
++          "archive_sha256": "ce53eb47058053ba92b454473be48fbf8c0c0a80d191afa58d10694d10430e39",
++          "team_id": "2DC432GLL2",
++          "identifier": "codex-responses-api-proxy"
++        }
++      }
++    }
++  }
++}
+diff --git a/handoff32/README.md b/handoff32/README.md
+index fd30a63ce9023f62aa409e5486a735a66987c112..8cfa76d99faadde520fe782ec8bb0637affc3b61 100644
+--- a/handoff32/README.md
++++ b/handoff32/README.md
+@@ -6,3 +6,3 @@
+ 
+-在本地文件系统使用 Python 3.11 或 3.12、SQLite WAL、文件锁和原子重命名。引擎只依赖标准库。选择官方 Codex CLI 0.177.4 的原生程序，设置 `CODEX_BIN` 为绝对路径。macOS 使用 Seatbelt。Linux 需先按《原生跨平台运行.md》核验隔离条件。离线流程不需要令牌、登录、正式审批或鉴权代理。
++正式验收使用 CPython 3.12，兼容开发最低为 3.11。请先按《跨平台验收.md》检查私有本地磁盘、SQLite WAL、文件锁和原子重命名。引擎只依赖标准库。选择官方 Codex CLI 0.177.4 的原生程序，设置 `CODEX_BIN` 为绝对路径。macOS 使用 Seatbelt。Linux 需先按《原生跨平台运行.md》核验隔离条件。离线流程不需要令牌、登录、正式审批或鉴权代理。
+ 
+@@ -10,3 +10,4 @@
+ 
+-    shasum -a 256 -c SHA256SUMS
++    if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
++    sh bench.sh doctor --release
+     sh bench.sh install "$CASE_ZIPS"
+@@ -46,3 +47,3 @@
+ 
+-先查冻结配置中的律师路由并发许可和服务总并发许可。多案共用一条并发上限为 1 的律师路由时，建议 A 让前案退出该通道后再安排下一案。已领案件仅按原身份核查。不得拆分容量文件、抬高并发限制或在行动时钟外另加等待时间。
++先查冻结配置中的律师路由并发许可和服务总并发许可。多案共用一条并发上限为 1 的律师路由时，建议让前案退出该通道后再安排下一案。已领案件仅按原身份核查。不得拆分容量文件、抬高并发限制或在行动时钟外另加等待时间。
+ 
+@@ -78,3 +79,3 @@
+ 
+-真实派发仅由 A 经原协调程序和项目原生入口执行。每题首轮一场，确有必要时最多再做一次从零复验。原批次计入首轮。核对在途进程、领取记录及全部原账本，切勿重复派发。复验使用全新目录、会话、请求和空账本，禁止沿用上一轮回答、摘要或成绩。低分及合法的不理想反馈均保留。
++新发行版的独立实验按《跨平台验收.md》使用统一入口，须单独审批。下列限制继续适用于已有批次。已有批次的真实派发仅由 A 经原协调程序和项目原生入口执行。每题首轮一场，确有必要时最多再做一次从零复验。原批次计入首轮。核对在途进程、领取记录及全部原账本，切勿重复派发。复验使用全新目录、会话、请求和空账本，禁止沿用上一轮回答、摘要或成绩。低分及合法的不理想反馈均保留。
+ 
+diff --git a/handoff32/原生跨平台运行.md b/handoff32/原生跨平台运行.md
+index a40f9e62241d316aceefaa23eab8689f70d1f316..66da38e46be93f27a5e7652ba51d9b39ca8cf7e8 100644
+--- a/handoff32/原生跨平台运行.md
++++ b/handoff32/原生跨平台运行.md
+@@ -2,3 +2,3 @@
+ 
+-从 ZIP 解压到新的私有目录。受控主机使用 Python 3.11 或 3.12、UTF-8 和支持 WAL、进程锁及原子操作的本地磁盘。初次安装可先在公共源码目录运行 `sh bench.sh install ../01_独立题包`。单案包已经包含本案，直接运行 `sh bench.sh list`。Mac 及 Linux 命令相同，程序依据所在系统选择隔离方式。
++从 ZIP 解压到新的私有目录。先按《跨平台验收.md》检查依赖锁。正式参考环境使用 CPython 3.12、UTF-8 和支持 WAL、进程锁及原子操作的本地磁盘。初次安装可先在公共源码目录运行 `sh bench.sh install ../01_独立题包`。单案包已经包含本案，直接运行 `sh bench.sh list`。Mac 及 Linux 命令相同，程序依据所在系统选择隔离方式。
+ 
+@@ -8,3 +8,3 @@
+ 
+-- Linux x86_64 需要允许普通用户创建用户、网络、挂载和 PID 命名空间的内核、系统 /usr/bin/python3、ldd、支持 --disable-userns 的非 setuid bubblewrap。默认检查 /usr/bin/bwrap，也可指定 `--bwrap "$BWRAP_BIN"`。Linux 正式直通的 CLI 和代理分别按 SHA-256 锁定。兼容的 CLI 可从官方 npm 发行物 @openai/codex 的 0.177.4-linux-x64 版本取得。CLI 摘要为 3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f，代理摘要为 3f7f09ba31ee6ed673176217a556a26a4432c452a95d3f090ee314678cc6bb4e。
++- Linux x86_64 与 ARM64 原生分支使用系统 /usr/bin/python3、ldd 和支持 --disable-userns 的非 setuid bubblewrap。需要用户、网络、挂载、PID、IPC 命名空间。默认检查 /usr/bin/bwrap，也可指定 `--bwrap "$BWRAP_BIN"`。两种架构的 CLI 和代理分别按 `dependencies.lock.json` 校验，不允许混搭。每台机器需单独运行原生预检。
+ - macOS 使用系统 Seatbelt。使用签名有效的官方应用程序，开发和离线联调在 Apple Silicon 进行。需支持 sandbox-exec。独占且无不可信本地用户或软件的工作站才可为正式配置增加 --dedicated-macos。Mac 官方代理在回环地址临时监听，不能用于多人共用的主机。客户端只可访问自身转发端口及受限的 MCP 通道。凭据通过私有管道交给官方鉴权进程。
+@@ -42,3 +42,3 @@
+ 
+-本批只允许窗口 A 在逐案核实外发、服务和费用授权后走原协调程序。模型及客户端预检见《正式配置与审批.md》。不得用单案脚本直接派发、改名重开或绕过领取。
++已有批次只允许窗口 A 在逐案核实外发、服务和费用授权后走原协调程序。模型及客户端预检见《正式配置与审批.md》。不得用单案脚本直接派发、改名重开或绕过领取。
+ 
+@@ -46,2 +46,2 @@
+ 
+-确认后台监管器处于运行状态后可断开终端。工作目录及密钥需遵循主机访问政策。账本和原始轨迹只存于私有目录。状态 verified 还需分别检查 hearing outcome、pending、调用统计及评分资格。离线模拟、合法的律师失败、技术故障和真实成绩分别报告。
++确认后台监管器进程和心跳正常，并确认主机的会话管理策略允许登出后继续运行，再断开终端。工作目录及密钥需遵循主机访问政策。账本和原始轨迹只存于私有目录。状态 verified 还需分别检查 hearing outcome、pending、调用统计及评分资格。离线模拟、合法的律师失败、技术故障和真实成绩分别报告。
+diff --git a/handoff32/正式配置与审批.md b/handoff32/正式配置与审批.md
+index a0c4fa2c2999ece88fd4fa155e300f0ed19ae45e..b3c90f0f0a9ec3de59f8591427549c706781d111 100644
+--- a/handoff32/正式配置与审批.md
++++ b/handoff32/正式配置与审批.md
+@@ -17,5 +17,5 @@
+ 
+-以下仅供 A 核对参数，预检不派发。由 A 的协调程序选定本轮真实案号与唯一实验号后，再比对 `study-plan` 摘要。Mac 必须是可信独占主机，原生配置需加 `--dedicated-macos`。Linux 按平台说明选用经核验的隔离方式。
++独立发行版的负责人按《跨平台验收.md》准备新案号与唯一实验号，预检不派发。原批次仍由 A 的协调程序核对身份。Mac 必须是可信独占主机，下列 Linux 示例在 Mac 上执行时须由负责人确认独占后给 native-config 追加 `--dedicated-macos`。Linux 按平台说明选用经核验的隔离方式。
+ 
+-    sh bench.sh native-config --codex "$CODEX_BIN" --only GPT --responses-proxy "$OFFICIAL_PROXY_BIN" --dedicated-macos --output clients.live.json
++    sh bench.sh native-config --codex "$CODEX_BIN" --only GPT --responses-proxy "$OFFICIAL_PROXY_BIN" --output clients.live.json
+     sh bench.sh study-plan --formal --cases "$CASE_ID" --experiment "$EXPERIMENT" --clients clients.live.json --models models.json --system GPT --grader GPT --grader Seed --parallel 1
+@@ -30,3 +30,3 @@
+ 
+-本批只有 A 能派发。协调程序先核对原计划、账本、锁和终态，按唯一单元领取后才能调用原生 `study --formal`。独立审批、确认参数和受控凭据均由负责人在本机提供。恢复只能在原任务退出且账本允许时用 `study-resume` 接续同一冻结身份。已确认提交继续使用原回执。无法确认且无幂等保证时封存，禁止补发。技术失败、授权阻塞、结果未知和律师失败分开记录。
++全新独立实验的授权、主机和记录与原批次分离。原批次只有 A 能派发。协调程序先核对原计划、账本、锁和终态，按唯一单元领取后才能调用原生 `study --formal`。独立审批、确认参数和受控凭据均由负责人在本机提供。恢复只能在原任务退出且账本允许时用 `study-resume` 接续同一冻结身份。已确认提交继续使用原回执。无法确认且无幂等保证时封存，禁止补发。技术失败、授权阻塞、结果未知和律师失败分开记录。
+ 
+diff --git a/handoff32/跨平台验收.md b/handoff32/跨平台验收.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2670bc1bc56de94884a9c6bcb2e6d77ec1963649
+--- /dev/null
++++ b/handoff32/跨平台验收.md
+@@ -0,0 +1,89 @@
++# DC5 独立安装与验收
++
++适用于经项目方重新制锁、签发并授权交付的版本。开发树可运行环境检查，只有完整发行包可验收。每个新实验使用独立的审批、私有目录和唯一实验号。现有计划仍由原负责人按原版流程管理，不得用本修订版接续、替换或复用。
++
++## 1. 准备主机
++
++| 层次 | 需要准备的环境 |
++|---|---|
++| 通用核心 | POSIX sh、dirname、64 位 CPython 3.12、UTF-8、标准库的 sqlite3、ssl、fcntl、socket、zlib 和 tarfile。无需 Python 第三方包。3.11 可用于兼容性开发。 |
++| 存储和进程 | 单机私有本地磁盘，支持 SQLite WAL、JSON、外键、跨进程 flock、硬链接、原子替换、文件与目录 fsync。需要进程组、继承文件描述符、Unix 套接字和 IPv4 回环。 |
++| Linux 原生 | x86_64 或 ARM64。非 setuid 的 bubblewrap 需支持 `--disable-userns`。内核和主机策略需允许该用户创建 user、mount、PID、IPC、net 命名空间。另需 /proc、发行版提供的 /usr/bin/python3 ≥ 3.9、对应标准库及 /usr/bin/ldd。 |
++| macOS 原生 | Intel 或 Apple Silicon。需系统 sandbox-exec 和 codesign。使用与物理架构相符的已签名程序。Apple Silicon 上的 Rosetta 解释器将单列。 |
++| 正式代理 | 需要官方 Responses API Proxy、可用的系统 TLS 信任根和独立审批。Linux 只从 /etc/ssl 或 /etc/pki 选取受系统管理的证书包，映射到鉴权进程内的 /etc/ssl/certs/ca-certificates.crt。macOS 必须使用可信独占工作站。 |
++| 可选后备 | 仅 Linux x86_64 的既有无网卡客体，使用单独锁定的 QEMU 平台和客体 Python 3.10。主程序仍用 3.12，后备平台的临时卷须允许启动 VMM。见《原生跨平台运行.md》。 |
++
++推荐在受管 Linux 主机上通过发行版签名软件源配置环境。例如 Ubuntu 24.04 可从 [Python 3.12 包](https://packages.ubuntu.com/noble/python3.12) 开始，配齐系统 Python、libc-bin、ca-certificates、bubblewrap。具体以主机探针为准。受限容器、用户命名空间禁用或旧 CPU 上的 CLI 启动失败均需先解决。旧 x86_64 主机尤其要实测 0.177.4，缺少 AVX 或 BMI2 的兼容性修订见[后续版本说明](https://github.com/openai/codex/releases/tag/rust-v0.178.0)。不能通过关闭安全策略、提权、换成非官方客户端或静默切换后端来通过验收。[bubblewrap 手册](https://manpages.debian.org/trixie/bubblewrap/bwrap.1.en.html) 说明了命名空间参数。不要在 NFS、SMB 或多主机共享目录运行账本，参见 [SQLite WAL 条件](https://sqlite.org/wal.html)。
++
++Git、Conda、IDE、开发窗口、Mac Terminal、caffeinate、npm、登录态、专用桌面路径和开发用审计脚本均非核心运行依赖。Linux 不需要 codesign。第三方无需使用开发者的环境目录。运行主程序无需 pip。`requirements.lock` 明确列出零个第三方 Python 包。`dependencies.lock.json` 记录解释器基线、系统能力和各目标资产摘要。内核、SQLite 及系统工具的实际版本或摘要应与预检结果一同留档。
++
++## 2. 核验发行包
++
++在解压前通过独立渠道核对发行签名和 ZIP 的外部摘要。进入新建的私有目录，使用 `umask 077` 解压。进入包含 `bench.sh` 的目录，确认源码和实验输出仅该用户可写。以下检查不登录、不发出模型请求。
++
++    umask 077
++    export DC5_PYTHON="$(command -v python3.12)"
++    if command -v sha256sum >/dev/null 2>&1; then
++        sha256sum -c SHA256SUMS
++    else
++        shasum -a 256 -c SHA256SUMS
++    fi
++    sh bench.sh doctor --release
++    "$DC5_PYTHON" -ISB -X utf8 b32tests/run.py
++
++源码开发可省略 `--release`。预检的 `status` 应为 `passed`，正式验收还要确认 `reference_python` 和 `release_checked` 均为 true。退出码 3 表示某项检查阻塞，查看 `failed_check` 和 `reason`。零次外部调用和 `authorized=false` 是正常结果。该检查不能替代外部签名验证或真实账户授权。
++
++若实验输出在另一卷，先创建仅本人可访问的目录，使用 `--work-dir "$OUTPUT"` 在该卷测试，再给 study 系列命令统一指定 `--output "$OUTPUT"`。需要自选临时空间时，设置 `DC5_TMPDIR` 为本机现有、非链接的 0700 私有绝对目录。路径需足够短以容纳 Unix 套接字。探针会检查实际字节长度。启动器及监管进程沿用该设置，沙箱中的客户端与案内工作进程仍使用各自私有空间。无须把临时目录改为共享可写。默认使用系统临时目录下的私有子目录。
++
++## 3. 离线安装和验证 Codex
++
++预先从 [OpenAI 0.177.4 发布页](https://github.com/openai/codex/releases/tag/rust-v0.177.4) 取得下表对应的原生单程序 tar.gz。安装器只接受锁中精确命名的压缩包。正式配置另备同一目标的 `codex-responses-api-proxy-目标.tar.gz`。不要使用 npm 包装脚本、DMG 或完整 package 压缩包替代单程序包。
++
++| 主机 | 发行目标 |
++|---|---|
++| Linux x86_64 | x86_64-unknown-linux-musl |
++| Linux ARM64 | aarch64-unknown-linux-musl |
++| macOS Intel | x86_64-apple-darwin |
++| macOS Apple Silicon | aarch64-apple-darwin |
++
++将 `ASSETS` 设为已备好压缩包的目录。以下安装位置必须尚不存在，其父目录须为当前用户私有。若准备正式代理，首次安装就在 install-client 后加 `--with-proxy`。不覆盖已有安装。安装程序检查包摘要、单一常规成员、程序架构与 Linux 可执行文件摘要或 Apple 签名，并固定输出文件名。未运行客户端安装脚本。
++
++    sh bench.sh install-client --archives "$ASSETS" --dest ./tools
++    CODEX_BIN="$PWD/tools/codex"
++    sh bench.sh doctor --release --profile native --codex "$CODEX_BIN" --archives "$ASSETS"
++
++已有受管原生程序也可直接指定 `--codex`。没有压缩包时可省略 doctor 的 `--archives`，届时不主张已经比对安装包。Linux 自定义受信任 bwrap 的绝对路径通过 `--bwrap` 同时提供给 doctor 和 native-config。显式客体后备通过同样的步骤用 `--linux-bundle` 二选一。
++
++预检在空白 HOME 和 CODEX_HOME 下启动沙箱内的原生 app-server，检查程序版本、唯一 court MCP 服务、五个工具的输入结构和未分配窗口的拒绝行为。不会请求模型、建立庭审、读取已有 Codex 登录文件或启用其他服务。官方客户端的 [MCP 状态接口](https://developers.openai.com/codex/app-server) 与项目内的标准库 stdio 桥共同完成检查。各平台共用 app-server 和原生线程恢复。既有 exec/resume 扩展仅供已验证的 Mac 路线，Linux 遇到该配置会拒绝，不能用其他会话接替。
++
++## 4. 安装题包与离线验收
++
++公共源码包执行 install，已内含本案的单题包可跳过。指定 `CASE_ZIPS` 为同一发行版题包路径，`CASE_ID` 为一个已获准的三位案号。确认 list 中该案 ready 为 true。只在新私有目录内运行，首次并发为 1。
++
++    sh bench.sh install "$CASE_ZIPS"
++    sh bench.sh list
++    sh bench.sh native-config --codex "$CODEX_BIN" --only GPT --output clients.local.json
++    sh bench.sh study --experiment local_check --cases "$CASE_ID" --clients clients.local.json --offline-api responses --system GPT --grader GPT --grader Seed --parallel 1 --background
++    sh bench.sh study-status --experiment local_check
++    sh bench.sh replay "$RESULT_ZIP" --sha256 "$KNOWN_RESULT_SHA256"
++
++最后一步在获得已封存结果路径及独立摘要后执行。只采信同计划、同运行时、同输入的终态和回放。技术失败、结果未知、待决项与有效成绩分别处理，详见 README。模拟轨迹和模拟评分不计入正式结果。严禁混用不同发行版的 LOCK、计划、账本或会话。
++
++后台监管使用独立 POSIX 会话和继承的单写锁，无需 Terminal 或图形桌面。后台返回只确认已提交监管进程。必须核对心跳、进程、状态和终态。受主机登出清理策略影响时使用管理员批准的持久会话或作业系统。机器休眠、重启和作业时限均需独立管理。不要按磁盘 PID 强杀、手工删锁或重置计时。中断后只在原进程退出、账本明确允许且无已封存终态时，按 README 以原身份执行 study-resume。未决外部请求不得自动重发。
++
++## 5. 全新正式实验的统一入口
++
++以下仅说明独立发行版的操作接口，不授权当前批次、新收费请求或任何外发。应先完成上一节的离线验收。macOS 的独占确认只能由确认主机符合条件的负责人显式提供。下列命令以 Linux 为例。确认是可信独占 Mac 后，负责人须在正式模式的 doctor 和 native-config 两条命令中分别追加 `--dedicated-macos`。代理自检只使用内置测试字面量并启动私有回环模拟端，不检查账户余额、模型可用性或正式通道的真实连通性。
++
++    OFFICIAL_PROXY_BIN="$PWD/tools/codex-responses-api-proxy"
++    sh bench.sh doctor --release --profile formal --codex "$CODEX_BIN" --responses-proxy "$OFFICIAL_PROXY_BIN" --archives "$ASSETS"
++    sh bench.sh native-config --codex "$CODEX_BIN" --only GPT --responses-proxy "$OFFICIAL_PROXY_BIN" --output clients.live.json
++    sh bench.sh study-plan --formal --cases "$CASE_ID" --experiment "$EXPERIMENT" --clients clients.live.json --models models.json --system GPT --grader GPT --grader Seed --parallel 1
++
++此处应停下审核计划。按《正式配置与审批.md》核对模型通道、数据外发权、服务条款、费用权限、计划摘要、有效期及每案审批。模板不能用于真实派发。正式凭据只由经授权的受控启动环境注入。不要运行交互登录或复制用户认证目录，不在配置文件、命令参数、日志或归档中填入密钥。
++
++以下是另行批准后才可使用的统一命令。审批文件和显式确认由授权人提供。环境预检不能生成这两项。
++
++    sh bench.sh study --formal --cases "$CASE_ID" --experiment "$EXPERIMENT" --clients clients.live.json --models models.json --system GPT --grader GPT --grader Seed --parallel 1 --approval "$APPROVAL_FILE" --confirm "$EXPLICIT_CONFIRMATION" --background
++
++新实验在目标机生成配置，路径与摘要随计划冻结。不能迁移旧计划后让它指向新安装。独立安装不需要两个开发窗口、个人用户名、原工程目录或任何夜间启动器。
+diff --git a/requirements.lock b/requirements.lock
+new file mode 100644
+index 0000000000000000000000000000000000000000..326c38b0773ef29760f408e7ef23c6d536706c75
+--- /dev/null
++++ b/requirements.lock
+@@ -0,0 +1,3 @@
++# CPython 3.12 reference. No third-party Python packages.
++# python3.12 -m pip install --no-index --require-hashes --no-deps -r requirements.lock
++# Native clients, platform requirements and asset hashes: dependencies.lock.json

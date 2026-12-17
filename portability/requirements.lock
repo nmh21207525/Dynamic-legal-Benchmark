@@ -1,0 +1,3 @@
+# CPython 3.12 reference. No third-party Python packages.
+# python3.12 -m pip install --no-index --require-hashes --no-deps -r requirements.lock
+# Native clients, platform requirements and asset hashes: dependencies.lock.json

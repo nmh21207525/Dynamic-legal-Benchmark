@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "python": {
+    "implementation": "CPython",
+    "reference": "3.12",
+    "minimum": "3.11",
+    "reference_tested": "3.12.11",
+    "third_party": []
+  },
+  "host": {
+    "shared": [
+      "POSIX sh",
+      "UTF-8",
+      "flock",
+      "hard links",
+      "atomic replace",
+      "directory fsync",
+      "AF_UNIX",
+      "IPv4 loopback",
+      "SQLite WAL, JSON and foreign keys",
+      "TLS trust roots for formal use"
+    ],
+    "linux": [
+      "non-setuid bubblewrap with --disable-userns",
+      "user, net, mount, PID and IPC namespaces",
+      "/proc",
+      "/usr/bin/python3 >=3.9",
+      "/usr/bin/ldd",
+      "root-managed system CA bundle in /etc/ssl or /etc/pki for formal use"
+    ],
+    "darwin": [
+      "/usr/bin/sandbox-exec",
+      "/usr/bin/codesign",
+      "dedicated macOS host for formal proxy"
+    ]
+  },
+  "codex": {
+    "version": "0.177.4",
+    "release": "https://github.com/openai/codex/releases/tag/rust-v0.177.4",
+    "release_id": 479869332,
+    "targets": {
+      "linux-x86_64": {
+        "cli": {
+          "archive": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "archive_sha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c",
+          "executable_sha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+          "sigstore_sha256": "cdd511b5181e1d020b4812246373a2780d368ef606eff0b362006868d520b2d3"
+        },
+        "proxy": {
+          "archive": "codex-responses-api-proxy-x86_64-unknown-linux-musl.tar.gz",
+          "archive_sha256": "1cbbfe107bbb3c91341e10b958c0827812d73df9988fd9a671adc2f374623ce2",
+          "executable_sha256": "3f7f09ba31ee6ed673176217a556a26a4432c452a95d3f090ee314678cc6bb4e",
+          "sigstore_sha256": "565e46ba195c681b91fe03b8a25da5141eaf4a9fac374226402c72c373029405"
+        }
+      },
+      "linux-arm64": {
+        "cli": {
+          "archive": "codex-aarch64-unknown-linux-musl.tar.gz",
+          "archive_sha256": "191243322a421a9d6004051abae7258438566b726ac748d91a10c6aaf01bfeff",
+          "executable_sha256": "8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5",
+          "sigstore_sha256": "a2e4e0909bd87fd72f951df041c6ca23826fa2dccfa67af632f31a33a53761cf"
+        },
+        "proxy": {
+          "archive": "codex-responses-api-proxy-aarch64-unknown-linux-musl.tar.gz",
+          "archive_sha256": "f9af38fd1f7e7a4c90642d388057144e6894f328e92b26c38ac5bd53c0a421f3",
+          "executable_sha256": "dfdfc70b64c4ae11babe5a401b5429672eb3832139fe91a4dc95c746ffd549c6",
+          "sigstore_sha256": "16729a1579d274bf8007b0c64e4c3ef33175dad104b2913cdf0c64fbdf5bef59"
+        }
+      },
+      "darwin-x86_64": {
+        "cli": {
+          "archive": "codex-x86_64-apple-darwin.tar.gz",
+          "archive_sha256": "9e1e400b020b294c79b3b4ea9a29a7c55a87c7ad6a8d242cbda2ecb9a51a139d",
+          "team_id": "2DC432GLL2",
+          "identifier": "codex"
+        },
+        "proxy": {
+          "archive": "codex-responses-api-proxy-x86_64-apple-darwin.tar.gz",
+          "archive_sha256": "00121f2acea1fc4499633f7a2767ca632c948a5e551903fe0643bcc23947d471",
+          "team_id": "2DC432GLL2",
+          "identifier": "codex-responses-api-proxy"
+        }
+      },
+      "darwin-arm64": {
+        "cli": {
+          "archive": "codex-aarch64-apple-darwin.tar.gz",
+          "archive_sha256": "3e43ec65bf306ff632639c68dda3be8569abae488898e5ac32fd33ddaf0338f1",
+          "team_id": "2DC432GLL2",
+          "identifier": "codex"
+        },
+        "proxy": {
+          "archive": "codex-responses-api-proxy-aarch64-apple-darwin.tar.gz",
+          "archive_sha256": "ce53eb47058053ba92b454473be48fbf8c0c0a80d191afa58d10694d10430e39",
+          "team_id": "2DC432GLL2",
+          "identifier": "codex-responses-api-proxy"
+        }
+      }
+    }
+  }
+}
