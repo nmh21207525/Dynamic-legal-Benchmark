@@ -19,6 +19,7 @@ import time
 import zlib
 
 LIMIT=64*1024*1024
+QUEUE_WAIT=33
 COMPACT='4c1e178f5be1209f528808f343090bae7ea37f1444b1ad5ffb314608ebecdab1'
 SHARED={401,402,403,451}
 AMBIGUOUS={408,409,500,502,503,504}
@@ -190,7 +191,7 @@ def endpoint_pair():
     return socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM)
 
 
-from benchmark32.dc5_diagnostics import ProxyExit,fields,eligible,PREPARE,AFTER,SEVERE
+from benchmark32.dc5_diagnostics import ProxyExit,fields,eligible,PREPARE,AFTER,INTEGRITY
 from benchmark32 import mac_auth
 from core004 import PYTHON,read,safe
 import errno
@@ -482,7 +483,10 @@ class Broker:
             # No verified identity yet. Never grant a retry from an unbound message.
             put(self.gate.root/('unbound-'+os.urandom(12).hex()+'.json'),
                 dict(case=case,stage=stage,**data),once=True)
-            self.refuse_all()
+            # A request refused because its own case is already closed must not
+            # stop every other case.
+            if data['reason']=='stopped':self.closed.add(case)
+            else:self.refuse_all()
             return
         identity=pin(key)
         wire=self.gate.root/('wire-'+identity+'.json')
@@ -502,7 +506,9 @@ class Broker:
                 send(s,canonical(rec))
             except OSError:pass
         if go:self.lost.add(case)
-        if data['reason'] in SEVERE or stage in ('policy','intent_check','storage'):
+        # Any other cause, including a SEVERE or unclassified one, closes only
+        # this case and only once its retries are exhausted.
+        if stage in INTEGRITY:
             self.refuse_all()
         elif not retry:self.closed.add(case)
 
@@ -527,7 +533,10 @@ class Broker:
             verify_intent(db,unit,meta,head,body)
             route=meta['route']
             deadline=min(meta['deadline'],time.monotonic()+600)
-            setup=min(deadline,meta['setup_end'],time.monotonic()+28)
+            # Local capacity queueing may use the client's whole READY wait
+            # (35 s in dc5_channel); its expiry is a retryable NOT_SENT. The
+            # 28 s preparation budget starts once both capacity leases are held.
+            setup=min(deadline,meta['setup_end'],time.monotonic()+QUEUE_WAIT)
             host=ARK if route=='seed' else PACKY
             trial=meta['trial']
             current=(case,meta['token'],trial)
@@ -562,6 +571,7 @@ class Broker:
             with lease(self.limits[route],setup,guard):
                 at('host_capacity')
                 with lease(self.hosts[host],setup,guard),self.acquire(case,route) as holder:
+                    setup=min(setup,time.monotonic()+28)
                     guard()
                     with holder.prepare(self.values,head,body,setup,guard,at) as (wire,finish,can_keep):
                         conn,reuse=holder.connect(host,setup,guard,at)

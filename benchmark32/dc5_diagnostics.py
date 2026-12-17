@@ -15,6 +15,8 @@ TEMP=frozenset(("timeout","dns_temporary","connection_reset","connection_aborted
 SEVERE=frozenset(("certificate","tls_policy","permission","resources","policy_rejected","invalid_frame",
                   "unsupported_host","dns_permanent","proxy_invalid","unclassified"))
 ALL=TEMP|SEVERE|{"proxy_exited","broken_ipc","deadline","stopped","incomplete_response","protocol_error"}
+# The broker's own integrity checks. A failure there is never retried.
+INTEGRITY=frozenset(("policy","intent_check","storage"))
 TERMINAL={"certificate":"certificate_rejected","tls_policy":"tls_setup_rejected",
           "dns_permanent":"dns_resolution_failed","proxy_exited":"official_proxy_exited",
           "permission":"transport_permission_denied","resources":"transport_resources_exhausted",
@@ -83,8 +85,7 @@ def fields(error):
                 tls_alert=alert,verify_code=verify,process_exit=exitcode)
 
 def eligible(stage,reason):
-    if stage not in PREPARE or reason not in TEMP:return False
-    if stage in ("proxy_exit","proxy_spawn","proxy_boot","proxy_connect","proxy_request","proxy_receive",
-                 "dns","tcp","tls_handshake","client_start","client_channel","ipc_handoff","ipc_receive"):
-        return True
-    return False
+    # Nothing has been written upstream in a preparation stage, so a retry can
+    # never duplicate a request. The reason is evidence for the log only; a
+    # local capacity wait ("deadline") or an unmapped errno is not fatal.
+    return stage in PREPARE and stage not in INTEGRITY and reason!="stopped"
