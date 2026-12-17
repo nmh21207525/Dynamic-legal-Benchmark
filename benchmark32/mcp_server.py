@@ -4,7 +4,7 @@ import json
 import socket
 import sys
 
-VERSION="court.mcp.v3.3.realtime-30s"
+VERSION="court.mcp.v3.4"
 REVISIONS=("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
 MAX_PACKET=64*1024*1024
 WINDOW={"type":"string","description":"Opaque opportunity issued to this client for this turn."}
@@ -22,7 +22,7 @@ def tool(name,description,**params):
 TOOLS=[
     tool("court_view","Optionally inspect the current authorized packet, including the feedback available to you."),
     tool("court_contract","Optionally inspect the current decision schema and operation."),
-    tool("court_begin_document","Irrevocably select one listed document action during the initial 30 seconds. Only that action can then be submitted, without restarting the writing clock.",
+    tool("court_begin_document","Irrevocably select one listed document action within the packet's decision_seconds. Only that action can then be submitted, without restarting the writing clock.",
          action=dict(type="string",description="Exact eligible document action.")),
     tool("court_action","Select an action in a decision with an action field. This submits your choice and consumes this opportunity.",
          action=dict(type="string",description="Exact action you have chosen under the current schema."),

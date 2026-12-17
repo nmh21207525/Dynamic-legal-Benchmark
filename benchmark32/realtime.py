@@ -7,10 +7,17 @@ import time
 
 from courtkit.util import digest, require
 from .models import Stop
+from . import TIMING
 
-VERSION="realtime-30s-effective-v2"
+# Seconds per opportunity, selected by benchmark32.TIMING. The stress track keeps
+# the former realtime limits. Both carry the compaction rule of v3.
+PROFILES={"liveness-600s":dict(version="liveness-600s-v3",
+                               limits={"interaction":600,"written":600,"closing_document":600,"assessment":600}),
+          "stress-30s":dict(version="realtime-30s-effective-v3",
+                            limits={"interaction":30,"written":180,"closing_document":300,"assessment":600})}
+VERSION=PROFILES[TIMING]["version"]
 SECOND=1_000_000_000
-LIMITS={"interaction":30,"written":180,"closing_document":300,"assessment":600}
+LIMITS=PROFILES[TIMING]["limits"]
 TECH=60
 TOOLS=30
 # The client's pinned, no-tools summary is maintenance. It is never charged and
@@ -431,7 +438,7 @@ class DecisionClock:
                 doc=record["document"]
                 selected=record.get("selection_ns")
                 require(self.desc.get("transport")=="native-mcp" and self.desc["role"]=="R_DEFENSE"
-                        and doc in DOCUMENTS and type(selected) is int and 0<=selected<=30*SECOND
+                        and doc in DOCUMENTS and type(selected) is int and 0<=selected<=LIMITS["interaction"]*SECOND
                         and selected<=record["charged_ns"],"invalid restored document clock")
                 self.document=doc
                 self.selection=selected
@@ -455,7 +462,7 @@ def verify_time(desc,record,kind,expected):
     if selected is not None:
         require(zone=="interaction" and desc["role"]=="R_DEFENSE"
                 and desc.get("transport")=="native-mcp" and selected in DOCUMENTS
-                and type(record["selection_ns"]) is int and 0<=record["selection_ns"]<=30*SECOND
+                and type(record["selection_ns"]) is int and 0<=record["selection_ns"]<=LIMITS["interaction"]*SECOND
                 and record["selection_ns"]<=record["charged_ns"],"invalid document commitment")
         zone=DOCUMENTS[selected]
     else:

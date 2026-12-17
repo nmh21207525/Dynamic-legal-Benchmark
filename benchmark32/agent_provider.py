@@ -18,7 +18,7 @@ INSTRUCTION=("You are the tested attorney. Decide independently from the current
              "Only the court MCP tools are available. You may submit directly or inspect this opportunity. "
              "Each opportunity has its own window_id and decision schema. Choose the action, arguments "
              "and timing yourself, using only permitted information and the applicable case rules. "
-             "You have 30 seconds per opportunity. Optional court_begin_document locks exactly one document_seconds "
+             "Each opportunity allows the decision_seconds stated in its packet. Optional court_begin_document locks exactly one document_seconds "
              "action within that time for a separate writing budget. No action change or restart is permitted. "
              "A single submission consumes the current opportunity. A submitted receipt remains effective "
              "when the host closes the turn. Wait for a new packet after submission.")

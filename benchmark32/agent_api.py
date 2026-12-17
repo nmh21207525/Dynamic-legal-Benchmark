@@ -51,7 +51,7 @@ def public(job):
                 schema=job["schema"],input=job["context"])
     if job.get("feedback"):
         fields["feedback"]=job["feedback"]
-    fields["decision_seconds"]=30
+    fields["decision_seconds"]=LIMITS["interaction"]
     fields["document_seconds"]=writing_options(job)
     return fields
 
