@@ -13,10 +13,12 @@ SECOND=1_000_000_000
 LIMITS={"interaction":30,"written":180,"closing_document":300,"assessment":600}
 TECH=60
 TOOLS=30
-COMPRESSION=60
-# The client's pinned, no-tools summary is maintenance. It has its own finite
-# wall allowance. No other model output can acquire time by claiming to summarize.
-CLIENT_WALL=LIMITS["interaction"]+LIMITS["closing_document"]+TECH+TOOLS+COMPRESSION+10
+# The client's pinned, no-tools summary is maintenance. It is never charged and
+# a completed summary is never rejected: this is only a liveness bound that
+# aborts a summary request still in flight. No other model output can acquire
+# time by claiming to summarize.
+MAINTENANCE_INFLIGHT=600
+CLIENT_WALL=LIMITS["interaction"]+LIMITS["closing_document"]+TECH+TOOLS+MAINTENANCE_INFLIGHT+10
 # An exception is always bound to a fully identified, document-only *opportunity*.
 # No reply can retrospectively turn an investigation or an objection into a brief.
 WRITING={}
@@ -28,8 +30,8 @@ PROGRAM_REASONS=frozenset(("client_initialize_or_resume","checkpoint","relay_inp
 POLICY=dict(version=VERSION,
             accounting="exclude_measured_client_setup_program_mcp_and_automatic_summary",
             unseparated_inference="charge_with_uncertainty",
-            native_maintenance=dict(version="client-compact-v1",cumulative_s=COMPRESSION,
-                                    reuse="bound_exact_history",repeated_stall="seal"),
+            native_maintenance=dict(version="client-compact-v2",cumulative_s=None,inflight_s=MAINTENANCE_INFLIGHT,
+                                    reuse="bound_exact_history",repeated_stall="record"),
             limits_s=LIMITS,technical_wait_s=TECH,court_execution_s=TOOLS,
             attempts=4,writing=[[*key,value] for key,value in sorted(WRITING.items())],
             start="complete_offer",end="complete_submission",late="audit_only",
@@ -157,7 +159,7 @@ class DecisionClock:
         if kind=="program":
             return CLIENT_WALL*SECOND
         if kind=="compression":
-            return COMPRESSION*SECOND
+            return MAINTENANCE_INFLIGHT*SECOND
         return SECOND*TECH-self.before_delivery-self.prior_tech if kind=="technical" else SECOND*TOOLS
 
     def _advance(self,t):
@@ -233,10 +235,10 @@ class DecisionClock:
         length=max(t-b,0)
         self.pauses.append(dict(kind=kind,reason=reason,offset_ns=b-self.start,ns=length))
         self.excluded[kind]+=length
-        if self.excluded[kind]>self._limit(kind):
+        # A completed summary is only recorded, never rejected after the fact.
+        if kind!="compression" and self.excluded[kind]>self._limit(kind):
             self.status,self.stop="error",t
-            raise Stop("native_compression_timeout" if kind=="compression" else
-                       "technical_window_exhausted",self.key)
+            raise Stop("technical_window_exhausted",self.key)
 
     @contextmanager
     def exclude(self,kind,reason):
@@ -255,9 +257,9 @@ class DecisionClock:
                     self._resume(self.now())
 
     def api_remaining(self,t):
-        left=self._limit("technical")-self.excluded["technical"]
         if self.compression_token:
-            return left+self._limit("compression")-self.excluded["compression"]-(t-self.in_api)
+            return self._limit("compression")-(t-self.in_api)
+        left=self._limit("technical")-self.excluded["technical"]
         return (left-(t-self.in_api) if self.start is None else
                 self.ns+left-self._charged(t))
 
@@ -274,9 +276,6 @@ class DecisionClock:
                 from .native_memory import authorized
                 require(self.status=="open" and self.requests and
                         authorized(self.desc,self.requests[-1],compression_token),"not a native maintenance request")
-                if self.excluded["compression"]>=self._limit("compression"):
-                    self.status,self.stop="error",t
-                    raise Stop("native_compression_timeout",self.key)
             self.compression_token=compression_token
             self.in_api=t
 
@@ -507,7 +506,7 @@ def verify_time(desc,record,kind,expected):
             used>=ordinary+record["prior_ns"]+record["simulation_ns"] and
             sums["technical"]==record["technical_ns"]<=TECH*SECOND-record["pre_delivery_ns"]-record["prior_tech_ns"] and
             sums["court"]==record["court_ns"]<=TOOLS*SECOND and
-            sums["compression"]==record.get("compression_ns",0)<=COMPRESSION*SECOND and
+            sums["compression"]==record.get("compression_ns",0) and
             sums["program"]==record.get("program_ns",0)<=CLIENT_WALL*SECOND and
             (used>record["limit_ns"])==(expected=="timeout"),"invalid decision deadline")
 

@@ -8,6 +8,7 @@
 !/pilot004/
 !/portability/
 !/transport/
+!/tests/
 !/.gitignore
 !/LOCK.json
 !/MCP.json
@@ -160,3 +161,5 @@
 !/portability/dependencies.lock.json
 !/portability/requirements.lock
 !/transport/broker004.py
+!/tests/*.py
+!/CHANGES_themis-1217.md
