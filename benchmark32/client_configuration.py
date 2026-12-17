@@ -7,7 +7,7 @@ from courtkit.util import require,canonical,atomic,digest
 from .codex_wire import EDITION
 from .config import verify_lock
 
-def make(binary,*,bwrap=None,bundle=None,proxy=None,dedicated=False,system="both",reviews=False):
+def make(binary,*,bwrap=None,bundle=None,proxy=None,dedicated=False,system="both",reviews=False,compact=None):
     def path(p,isdir=False):
         p=Path(p).resolve(strict=True)
         require((p.is_dir() if isdir else p.is_file()),"unexpected platform path")
@@ -27,13 +27,15 @@ def make(binary,*,bwrap=None,bundle=None,proxy=None,dedicated=False,system="both
             direct["dedicated_macos"]=True
     else:
         require(not dedicated,"offline config does not load a proxy")
+    require(compact is None or not proxy and type(compact) is int and compact>0,
+            "a compaction threshold override is for offline configs only")
     roles=["grader.GPT"] if reviews else ["court","judge","juror","grader.GPT"]
     doc={"@roles":{k:direct for k in roles}}
     if not reviews:
         # Local usage is measured in Unicode characters. With the live
         # token threshold, reading a single long packet can repeatedly
         # compact the same opportunity before the client can act.
-        threshold=base["compact_tokens"] if proxy else 720000
+        threshold=base["compact_tokens"] if proxy else (compact or 720000)
         if system in ("both","GPT"):doc["GPT"]=dict(direct,compact_tokens=threshold)
         if system in ("both","Seed"):doc["Seed"]=dict(base,compact_tokens=threshold)
     return doc
@@ -49,10 +51,11 @@ def write(args):
     p.add_argument("--dedicated-macos",action="store_true",help="仅限受信任的独占 macOS 工作站")
     p.add_argument("--only",choices=("GPT","Seed","both"),default="both")
     p.add_argument("--reviews",action="store_true",help="仅对已封存轨迹重新评分")
+    p.add_argument("--compact-tokens",type=int,help="仅离线配置：降低压缩阈值（本地按字符计），配合 --fault compact-slow 演练")
     a=p.parse_args(args)
     lock=verify_lock()
     doc=make(a.codex,bwrap=a.bwrap,bundle=a.linux_bundle,proxy=a.responses_proxy,
-             dedicated=a.dedicated_macos,system=a.only,reviews=a.reviews)
+             dedicated=a.dedicated_macos,system=a.only,reviews=a.reviews,compact=a.compact_tokens)
     require(not a.output.is_symlink() and not a.output.exists(),"use a new configuration path")
     atomic(a.output,doc)
     print(canonical(dict(status="configured",release=lock["release"],clients_sha256=digest(doc),

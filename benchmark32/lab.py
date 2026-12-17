@@ -62,8 +62,11 @@ class ExchangeFaults:
         pool.connect = instrument
 
 
-FAULTS = ("rt-advance","rt-calendar","rt-wall","rt-missing-vote","rt-missing-judge","rt-missing-election","rt-api","native-cut","native-limit","unit-stall","unit-overrun","dynamics","role-block","field-replay","native-exit","coordinator-exit","grade-restart","grade-item","grade-storage","refusal","recover-wire",
+FAULTS = ("rt-advance","rt-calendar","rt-wall","rt-missing-vote","rt-missing-judge","rt-missing-election","rt-api","native-cut","native-limit","unit-stall","unit-overrun","dynamics","role-block","field-replay","native-exit","coordinator-exit","grade-restart","grade-item","grade-storage","refusal","recover-wire","compact-slow",
           "early","bad-action","bad-target","bad-filename","citation-004","jury-repair","unknown-control","public-target")+LENGTH_MODES
+# compact-slow: every native client summary takes this long at the isolated
+# upstream, longer than the former 60 s compaction cap (004 took 62.71 s).
+COMPACT_SLOW=65
 
 
 class Lab:
@@ -254,7 +257,8 @@ class Lab:
     def service(self,directory,latency):
         from .local_http import Service
         from .simulator import respond
-        return Service(respond,path=directory,fault=self.fault,latency=latency/1000)
+        return Service(respond,path=directory,fault=self.fault,latency=latency/1000,
+                       compact_delay=COMPACT_SLOW if self.mode=="compact-slow" else 0)
 
     def attach(self,pool):
         if self.exchange:

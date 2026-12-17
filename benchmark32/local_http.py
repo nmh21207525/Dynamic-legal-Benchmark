@@ -74,12 +74,13 @@ class Handler(BaseHTTPRequestHandler):
 
 class Service:
     """Cache physical responses separately to test loss after the server commits."""
-    def __init__(self, respond, *, path=None, fault=None, latency=0):
+    def __init__(self, respond, *, path=None, fault=None, latency=0, compact_delay=0):
         self.respond = respond
         self.path = path
         self.fault = fault
         self.fixture_by_key = {}
         self.latency = latency
+        self.compact_delay = compact_delay
         self.lock = threading.RLock()
         self.threads = []
         self.active = self.peak = 0
@@ -202,6 +203,9 @@ class Service:
         try:
             if self.latency:
                 time.sleep(self.latency)
+            if self.compact_delay and not request["tools"]:
+                # A slow, but complete, client summary (lab fault compact-slow).
+                time.sleep(self.compact_delay)
             with self.locks[int(key[:8],16)%len(self.locks)]:
                 data=path.read_bytes() if path and path.exists() else self.cached.get(key)
                 if data is not None:
